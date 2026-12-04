@@ -27,8 +27,6 @@ function Add-SkillRow([string]$skPath, [string]$relDir) {
 }
 
 function Add-SkillsInDir([string]$dirFull, [string]$relDir) {
-    # 含 .mirror 标记的子树整体跳过（各 sync-* 上游同步工作流维护的镜像目录）
-    if (Test-Path (Join-Path $dirFull '.mirror')) { return }
     $skPath = Join-Path $dirFull 'SKILL.md'
     if (Test-Path $skPath) { Add-SkillRow $skPath $relDir }
     Get-ChildItem $dirFull -Directory | Sort-Object Name | ForEach-Object {
@@ -36,7 +34,7 @@ function Add-SkillsInDir([string]$dirFull, [string]$relDir) {
     }
 }
 $rows = @()
-# 镜像目录（含 .mirror 标记，由各 sync-* 上游同步工作流维护）不计入自建技能表；支持任意深度嵌套，按路径排序保持同组相邻
+# 支持任意深度嵌套，按路径排序保持同组相邻
 Get-ChildItem $skillsDir -Directory | Sort-Object Name | ForEach-Object {
     Add-SkillsInDir $_.FullName $_.Name
 }

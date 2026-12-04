@@ -6,9 +6,7 @@
 
 ## 唯一数据源与产物边界
 
-- **技能 = `skills/**/SKILL.md`**，布局只分两类：
-  - **自建技能**：直接放 `skills/<name>/` 顶层（如 `bootstrapblazor`、`github-actions`）。不预套分组层；支持文件（`references/`、`scripts/`、`examples/`）放自己目录内，不散落仓库根。真需要隔离某批技能时再 `git mv` 成 `skills/<group>/<name>/`——安装侧整目录拷贝、技能 ID 取叶目录名，与目录层级无关，所以改层级对用户侧零影响。
-  - **上游镜像**：整体放 `skills/<镜像名>/`（如 `obra-superpowers`），由 sync workflow 全量覆盖 → **禁止手动修改**（改了会被下次同步冲掉）；目录内 `.mirror` 标记使其自动排除出 README 自建技能表。
+- **技能 = `skills/**/SKILL.md`**：直接放 `skills/<name>/` 顶层（如 `bootstrapblazor`、`github-actions`）。不预套分组层；支持文件（`references/`、`scripts/`、`examples/`）放自己目录内，不散落仓库根。真需要隔离某批技能时再 `git mv` 成 `skills/<group>/<name>/`——安装侧整目录拷贝、技能 ID 取叶目录名，与目录层级无关，所以改层级对用户侧零影响。
 - **`README.md` 是自动生成的产物**：技能表格由 `scripts/update-readme.ps1` 从各技能 frontmatter 生成（AUTO-GENERATED 注释块包裹），**不要手改表格**；块外的安装/卸载文案是手写区，可正常编辑。
 - **安装/卸载脚本**：`scripts/install-skills.sh` / `scripts/uninstall-skills.sh`，对外命令见 README 顶部。整目录原子替换到全局 `skills/just-silver-skills/`（Windows 即 `%USERPROFILE%\.config\opencode\skills\just-silver-skills\`），安装/卸载只动这一个目录，不碰同级他人技能。
 
@@ -32,9 +30,9 @@
 
 ## CI 通用铁律（改 workflow / 脚本前必读）
 
-- **并发**：直接推 main 的 workflow（update-readme / update-actionlint）共用 `concurrency.group: auto-commit-main`（`cancel-in-progress: false`）排队串行——回推类禁用 `true`（会取消还没 push 的运行，丢提交）；定时任务靠共用分组排队，不另找时间错峰。sync-* 推 `sync/*` 分支不直接推 main，用独立分组（`sync-<name>`）。
+- **并发**：直接推 main 的 workflow（update-readme / update-actionlint）共用 `concurrency.group: auto-commit-main`（`cancel-in-progress: false`）排队串行——回推类禁用 `true`（会取消还没 push 的运行，丢提交）；定时任务靠共用分组排队，不另找时间错峰。
 - **回推前一律 `git pull --rebase`**（排队只保证不同时跑，不保证 base 最新，避免 non-fast-forward）。
-- **PowerShell 里判"有没有变更"必须看输出**：`$staged = git diff --cached --name-only` + `[string]::IsNullOrWhiteSpace($staged)`；**别写 `if (git diff --cached --quiet)`**——PowerShell 取的是命令 stdout（为空恒假），分支永不执行，无变更时照样 commit/pull/push 空转并打印"已自动提交并推送"（2026-09-30 已在 update-readme / update-actionlint 修掉，同类写法见 sync-upstream-skills.yml 注释）。
+- **PowerShell 里判"有没有变更"必须看输出**：`$staged = git diff --cached --name-only` + `[string]::IsNullOrWhiteSpace($staged)`；**别写 `if (git diff --cached --quiet)`**——PowerShell 取的是命令 stdout（为空恒假），分支永不执行，无变更时照样 commit/pull/push 空转并打印"已自动提交并推送"（2026-09-30 已在 update-readme / update-actionlint 修掉）。
 - **防循环链**：`skills/**` 变更 → update-readme → 只提交 `README.md`（不在 `skills/**` 内）→ 终止。改 `update-readme.yml` 时保留 `paths` 过滤。
 - **上传 `.github/workflows/` 文件**一律用 git push（REST API 无 Workflows 权限）。
 - **新增/修改 schedule 类 workflow 后必须立即 `gh workflow run` 手动冒烟**，不得等调度窗口（路径 bug 曾潜伏到首次手动触发才暴露）。
@@ -42,7 +40,7 @@
 
 ### 安装/卸载脚本与 CI 的关系
 
-- **无耦合：改脚本不需要动 workflow**。4 个 workflow 都不引用 `scripts/*.sh`、也不做技能安装；`update-readme.yml` 的 `paths: ['skills/**']` 过滤使"只改 `scripts/` / `README.md` / `AGENTS.md`"的提交不触发任何 CI 运行——设计如此，别当漏配或回归。
+- **无耦合：改脚本不需要动 workflow**。2 个 workflow 都不引用 `scripts/*.sh`、也不做技能安装；`update-readme.yml` 的 `paths: ['skills/**']` 过滤使"只改 `scripts/` / `README.md` / `AGENTS.md`"的提交不触发任何 CI 运行——设计如此，别当漏配或回归。
 - **发布的脚本靠 push main 生效**：README 的 `curl` 从 `raw.githubusercontent.com/Just-Silver/just-silver-skills/main/scripts/*.sh` 取。这类提交不产生 CI 运行记录，**别用"CI 没跑过"判断脚本没生效**（对拉远端与本地字节是否一致即可验证）。
 - **脚本没有 CI 兜底**：仓库里唯一无人守门的产物就是这两个 sh（技能有 README 生成器、workflow 有 actionlint）。改完只能人工冒烟，用下面这套隔离冒烟（只动 `%TEMP%`，绝不碰真实 `~/.config/opencode/skills/just-silver-skills`）：
   ```pwsh
@@ -58,8 +56,5 @@
 |---|---|---|
 | `update-readme.yml` | push main 且 `paths: ['skills/**']`（或手动） | 跑脚本 → 只提交 `README.md` |
 | `update-actionlint.yml` | 每周一 03:00 UTC + 手动兜底（push 不触发） | 跑 `update-actionlint.ps1` 轮询最新 actionlint → 绿灯自动提交二进制+版本；红灯截停改开 PR；本地 exe 缺失强制重下（A1 自愈） |
-| `sync-obra-superpowers.yml` | 每周一 03:00 UTC + 手动 | thin caller，只填 inputs；调可复用模板 `sync-upstream-skills.yml`（`workflow_call`）→ 推 `sync/*` 分支开 PR，review 后手动合并 |
 
 路径注意：actionlint 脚本在 **技能目录** `skills/github-actions/scripts/update-actionlint.ps1`（不是仓库根 `scripts/`）——两处同名 `scripts/` 勿混。
-
-新增上游镜像同步：复制 caller 为 `sync-<name>.yml` → 填 inputs（`dst_dir` 必须 `skills/<name>` 顶层）→ concurrency 用独立分组 `sync-<name>` → 模板自动写 `.mirror` → 立即冒烟。

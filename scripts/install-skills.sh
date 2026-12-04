@@ -61,7 +61,7 @@ else
 fi
 
 # ---- 对比新旧，逐技能得出真实状态（新增 / 更新 / 移除 / 未变），不再一律显示"已安装" ----
-# 技能键 = SKILL.md 相对技能根的目录路径（如 github-actions、obra-superpowers/writing-skills）
+# 技能键 = SKILL.md 相对技能根的目录路径（如 github-actions、bootstrapblazor）
 skill_key() { local p="${2#"$1"/}"; printf '%s' "${p%/SKILL.md}"; }
 dirs_differ() { ! diff -rq "$1" "$2" >/dev/null 2>&1; }
 
