@@ -1,155 +1,70 @@
 # .NET 框架级实践（framework-practices）
 
+<!-- 职责：.NET 通用资源、运行期、数据与安全规则；不写：具体框架应用组装、UI 行为归属或对象映射配置。 -->
+
 > 原则与取舍见 `design-principles.md`；组装点与项目结构见 `app-composition.md`。
 > 内容以 Microsoft 官方文档为准，凭记忆臆造 API 前先查证。
 
 ## 1. DI 生命周期
 
-| 生命周期 | 注册 | 实例 | 典型用途 |
-|----------|------|------|----------|
-| Transient | `AddTransient` | 每次解析都新建 | 无状态、轻量、短命 |
-| Scoped | `AddScoped` | 每个 scope 一个（Web 每请求） | `DbContext`、工作单元/请求级状态 |
-| Singleton | `AddSingleton` | 全应用一个 | 全局共享的服务、创建昂贵的对象、缓存、配置 |
+| 生命周期 | 实例复用 | 选择条件 |
+|---|---|---|
+| Transient | 每次解析新建 | 每次解析需要独立实例 |
+| Scoped | 每条注册在一个 Scope 内复用 | 工作单元、窗口或会话内共享 |
+| Singleton | 每条注册在一个根容器内复用 | 全局共享或创建昂贵，满足实际并发安全要求 |
 
-选择依据**实际生命周期与线程安全要求**，不要为省实例而无脑 Singleton。Singleton 必须线程安全。
+按实例共享范围、状态隔离、资源所有权和并发要求选择，不按项目类型或个人偏好机械选择。
 
-### 怎么选（需求驱动，不是偏好）
+### Scope 的创建、解析与释放
 
-官方口径（guidelines）：**多数容器把 `Transient` 作为默认作用域**；`Singleton` 的正当理由是「**全局共享**」或「**创建昂贵**」——官方提醒**不要无理由地给无状态服务加 `Singleton`**，但**全局共享的无状态服务**用 `Singleton` 是常见做法（官方 service-lifetimes 亦言「Singleton 常用于无状态服务」）。所以**不要问「默认用哪个」，按需求选**：
-
-1. **会不会同时存在多份？** 会 → 就不能是 `Singleton`。
-2. **谁需要共享同一份？** 共享同一份 → `Scoped`/`Singleton`；各持独立一份 → `Transient`。
-3. **实现 `IDisposable` 时，谁负责释放？** 必须能指出释放边界 → 见下节。
-
-> `Scoped` 的「一个 scope」是什么，由**应用决定边界**：Web 是每请求；桌面就是每个窗口 / 每个对话框 / 每次操作——**须自己 `CreateScope()`**（桌面运行时**不会**替你自动开，不同于 ASP.NET 每请求自动开）。
-
-### 可释放对象（`IDisposable`）的归宿
-
-官方硬规则：**不要用 `Transient` 注册 `IDisposable`**；**不要从根容器解析 `Transient`/`Scoped` 的 `IDisposable`**。可释放对象必须有**会被释放的边界**：
-
-| 归宿 | 谁释放 | 何时用（官方按**场景**给方案，无优先级排序） |
-|------|--------|--------|
-| 工厂（`new` / `ActivatorUtilities.CreateInstance`） | **调用方**（`using`） | 官方「瞬态、有限生命周期」场景：需要新实例、且用后即释放 |
-| `Scoped` + 每单元 `CreateScope()` | scope（自动） | 官方「共享实例、有限生命周期」场景：同一工作单元内共享，且随 scope 结束释放 |
-| `Singleton` | 容器（关机时一次） | 全局共享、创建昂贵、且线程安全 |
-| ~~`Transient`（从根/长命 scope 解析）~~ | ❌ 无边界 → 泄漏 | **禁止**（见「🔴 可释放瞬态被容器强引用」） |
-
-> ⚠️ 官方另有规则：**接收方不要手动 `Dispose` 由容器解析出来的依赖**（官方原话「The receiver of the IDisposable dependency shouldn't call Dispose on that dependency」）。**可释放对象若由容器拥有，就交给容器释放**；只有**工厂模式**（容器不拥有）才由调用方 `using`。两者混用 = 二次释放。
-
-> `IServiceScopeFactory` **始终注册为 Singleton**（官方：always registered as a singleton），任何用了 DI 的应用都能直接注入；scope 的**创建时机与边界由你决定**。
-
-### captive dependency（头号坑）
-
-长生命周期服务**不能**直接注入更短生命周期的依赖：
+- `AddScoped` 只声明生命周期；构造函数注入、方法调用、线程和 C# 大括号均不会自动创建 DI Scope。
+- ASP.NET Core 为 HTTP 请求提供 Scope；桌面、控制台和后台任务按需要在入口显式创建。
+- 注入容器内置的 `IServiceScopeFactory`，使用 `CreateScope()` 或 `CreateAsyncScope()`；从该 Scope 的 `ServiceProvider` 解析入口对象，内部依赖仍通过构造函数注入。
+- 同一 Scope 内复用 Scoped 实例；不同 Scope 独立。Microsoft DI 的 Scope 不具有父子实例继承关系。
+- 从根容器解析 Scoped：开启 `ValidateScopes` 时拒绝；关闭时会由根容器长期持有。禁止用关闭验证规避错误。
+- Scope 释放其拥有的可释放 Scoped 和 Transient 实例。依赖图存在仅实现 `IAsyncDisposable` 的服务时，使用 `CreateAsyncScope()` 与 `await using`，同步释放会抛异常。容器的释放路径也要满足该条件。
 
 ```csharp
-// ❌ Singleton 捕获 Scoped/Transient：短命依赖被提升为单例
-services.AddSingleton<ReportService>();   // 依赖 IRepository(Scoped)
-services.AddScoped<IRepository, EfRepository>();
-```
-
-- 真正要避免的是 **Singleton 捕获 Scoped**（如 `IOptionsSnapshot`、`DbContext`）——短命依赖被提升为单例，其释放时机与线程安全假设全部错位。
-- Singleton 依赖 Transient 是**允许**的，但该 Transient 会被提升为单例生命周期、**必须线程安全**。
-- **但若该 Transient 实现 `IDisposable`/`IAsyncDisposable`，规则完全不同**——见下节。
-- `IOptions`/`IOptionsMonitor`/`ILogger` 都是 Singleton，可安全注入任何生命周期。
-- **typed client（`AddHttpClient<T>`）是 Transient**，不要被 Singleton 捕获（见第 4 节）。
-
-> 排查“无法解析 X while attempting to activate Y”：注册顺序、生命周期、构造函数歧义（多个可解析构造函数会抛异常）。
-
-### 🔴 可释放瞬态被容器强引用（隐形泄漏 · 红区）
-
-> **这是红区，不是建议。** 命中即停手改正，不要用下列理由放行——每一条都已在本机实测推翻：
-
-| 你的辩解 | 实测事实 |
-|---|---|
-| 「我在循环里 `using` 了，没漏」 | 实例仍被根容器**强引用**，20 万次解析后堆增长 **206 MB**；`using` 只释放资源，**不摘引用** |
-| 「我把 `Dispose` 写好了」 | 容器在 scope 释放时会**再 `Dispose` 一次**——你的用法变成**二次释放** |
-| 「我改成工厂注册绕开追踪」 | `AddTransient(sp => new X())` **照样被追踪**（实测堆增长 103 MB） |
-| 「跑了几个月都正常」 | 泄漏是**线性累积**：1 次/秒 ≈ 每天 8.6 万个永不回收的对象，崩溃只是时间问题 |
-
-**规则：容器会强引用它创建的每一个 `IDisposable`/`IAsyncDisposable` 实例，直到「拥有它的那个 scope」被释放。** 根容器（root provider）本身就是一个 scope，活到进程退出——所以**从根容器解析可释放瞬态 = 内存只增不减**。
-
-三点反直觉，务必记住：
-
-- **每个实例被永久钉在堆上**：托管内存随解析次数无界增长（句柄另算）。
-- **手动 `Dispose()` 救不了**：`Dispose` 只释放该实例自己的资源，**不会**把它从容器的追踪列表里摘掉；它反而会**二次释放**（容器在 scope 释放时再 `Dispose` 一次）。
-- **`Dispose` 边界 = scope 边界**：容器在**拥有它的 scope 释放时**统一 `Dispose`。官方 guidelines 明说：**不要用 `Transient` 生命周期注册 `IDisposable`**。
-
-典型触发点（都长得很正常）：
-
-```csharp
-// ❌ Singleton 里注入 IServiceProvider（= 根容器），每次循环都解析一个可释放瞬态
-public sealed class PollingService(IServiceProvider provider) : BackgroundService
+public sealed class JobRunner(IServiceScopeFactory scopes)
 {
-    protected override async Task ExecuteAsync(CancellationToken ct)
+    public async Task RunAsync(CancellationToken ct)
     {
-        while (!ct.IsCancellationRequested)
-        {
-            using var session = provider.GetRequiredService<PlcSession>(); // PlcSession : IDisposable
-            await session.PollAsync(ct);   // 每秒泄漏一个
-            await Task.Delay(1000, ct);
-        }
+        await using var scope = scopes.CreateAsyncScope();
+        var job = scope.ServiceProvider.GetRequiredService<Job>();
+        await job.ExecuteAsync(ct);
     }
 }
 ```
 
-改法（**官方正面回答是：不要用 `Transient` 注册 `IDisposable`**，然后二选一——`Scoped` 走 scope，或工厂模式由消费者释放）：
+容器解析遵循 `SKILL.md` 的运行时解析边界。桌面项目启用 `ValidateScopes`、`ValidateOnBuild`，使用 Host 时检查其实际配置。再实际解析关键入口和工厂路径，构建验证跳过开放泛型，也不会执行注册委托检查其内部解析。
 
-1. **开一个 scope，把工作单元关进去**：
+### 可释放对象的生命周期与所有权
 
-   ```csharp
-   public sealed class PollingService(IServiceScopeFactory scopes) : BackgroundService
-   {
-       protected override async Task ExecuteAsync(CancellationToken ct)
-       {
-           using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
-           while (await timer.WaitForNextTickAsync(ct))
-           {
-               await using var scope = scopes.CreateAsyncScope();   // 每轮一个 scope
-               var session = scope.ServiceProvider.GetRequiredService<PlcSession>();
-               await session.PollAsync(ct);
-               // 不要再自己 using session：交给 scope，避免二次释放
-           }
-       }
-   }
-   ```
+| 需求 | 选择 | 释放者 |
+|---|---|---|
+| 独立创建，用后立即释放 | 调用方拥有的工厂 | 调用方 `using` / `await using` |
+| 工作单元内共享 | Scoped + 有限 Scope | Scope |
+| 同一有限 Scope 内需要多个独立实例 | Transient（明确释放边界时允许） | Scope |
+| 全局共享 | Singleton | 拥有实例的容器 |
 
-   - `IServiceScopeFactory` 由容器自动提供，**无需注册**；Singleton 里**只注入它**，不要注入 `IServiceProvider` 当定位器。
-   - 这是官方教程「Use scoped services within a BackgroundService」与官方 overview 的范本写法。
+- 禁止从根容器或长生命周期 Scope 反复解析短期使用的瞬态对象，若该对象或依赖链中含容器拥有的 `IDisposable` / `IAsyncDisposable`。容器持有可释放实例直到其所属边界结束。调用方工厂只负责自己创建的对象，其中由容器解析的依赖仍受原 Scope 约束。
+- 不手动释放由容器拥有的依赖；`Dispose` 不会解除容器追踪，并可能造成重复释放。外部创建并传入容器的实例由其所有者释放。
+- `AddTransient(sp => new X())` 仍由容器追踪，不等于调用方拥有的工厂。
+- 工厂可用 `new` 或 `ActivatorUtilities.CreateInstance<T>` 创建调用方拥有的对象。对象的使用和释放必须在其所需依赖仍有效期间完成，必要时为整个依赖图建立短 Scope。
+- 循环或定时任务按工作单元创建并释放 Scope，不将短生命周期 Scope 放在长期循环外。
 
-> ⚠️ `CreateScope()` 只在**每轮/每批**创建时才有效。把 scope 建在长循环**外面**，等于换成另一个长命 scope，照样累积。
+### 订阅、回调与结束顺序
 
-2. **提升为 `Scoped`**：若「一个工作单元一个实例」正是语义，直接注册 `AddScoped`——既表达意图，也把释放边界交给 scope。**能用 `Scoped` 就不要用 `Transient`**。
+- 注册方确认谁拥有事件订阅、监听器或计时器。发布者可能比订阅者活得更久时，例如全局事件或 `IOptionsMonitor<T>.OnChange`，保留注销所需的委托或返回的句柄。`CancellationToken.Register` 返回的注册和自己创建的计时器也随所有者结束释放。订阅与发布者同寿且无需提前停用时，无须专为订阅给类型加 `IDisposable`。
+- 在窗口、组件、宿主退出及部分初始化失败时，先阻止新工作进入并停用或注销回调源，对已接收的工作按契约请求取消或继续处理，再等待收尾，最后释放工作使用的资源。注销能否等待正在执行的回调取决于 API。
+- `System.Threading.Timer.DisposeAsync()` 可等待计时器回调完成。普通委托事件解绑和 `IOptionsMonitor<T>.OnChange` 的句柄释放不提供在途回调排空保证。回调另起的异步任务按第 6 节跟踪。等待回调时，避免持有其完成所需的锁或在同一回调里等待自身结束。
 
-3. **工厂模式**（官方对「瞬态、有限生命周期」场景的正式方案）：**根本不注册**这个类型，改为注册一个**工厂**（单例），由它提供实例、由消费者负责释放——容器不认识这些实例，自然不追踪。**这是官方认可的解法，不是绕路**：
+### 依赖捕获
 
-   ```csharp
-   public sealed class PlcSessionFactory(IServiceProvider sp)   // 或注册为 static 工厂
-   {
-       public PlcSession Create() => new PlcSession();          // 无依赖时直接 new
-       // 有依赖时：ActivatorUtilities.CreateInstance<PlcSession>(sp) —— 官方推荐的工厂实现手段
-   }
-
-   services.AddSingleton<PlcSessionFactory>();
-   // 消费方：using var session = factory.Create();
-   ```
-
-   > 注意：`AddTransient(sp => new PlcSession())` **不是**工厂模式——它仍注册为 Transient，工厂创建的实例**照样被追踪**。
-
-4. 也可用 `ActivatorUtilities.CreateInstance<T>(sp)` 直接构造（容器不追踪），无需额外工厂类；代价是它**绕过容器**，依赖关系不如显式工厂清晰。
-
-### 权威来源（改写自官方原文，非二手结论）
-
-- 官方 guidelines「IDisposable guidance for transient and shared instances」：
-  - **Don't register `IDisposable` instances with a transient lifetime. Use the factory pattern instead.**
-  - **Don't resolve `IDisposable` instances with a transient or scoped lifetime in the root scope.**
-  - 官方对照两种改法：「瞬态、有限生命周期」→ 工厂模式（工厂可注入 `IServiceProvider`，用 `ActivatorUtilities.CreateInstance` 构造并自行释放）；「共享实例、有限生命周期」→ `Scoped` + `IServiceScopeFactory.CreateScope()`。
-  - 官方另有明确规则：**接收方不应手动 `Dispose` 由容器解析出来的依赖**（「The receiver of the IDisposable dependency shouldn't call Dispose on that dependency」）——即：**给了容器托管就不要再手动释放**，两者混用会造成二次释放。
-- 教程「Use scoped services within a BackgroundService」+ overview「Scope scenarios」：`BackgroundService` / `IHostedService` 用 `IServiceScopeFactory` + `CreateAsyncScope()`（官方两处均给出同一范本）。
-- 教程「Use the .NET Generic Host in a WPF app」：桌面推荐 `Host.CreateApplicationBuilder` + 去掉 `StartupUri` + `Startup`/`Exit` 挂接 + `_host.Services.GetRequiredService<MainWindow>()`。
-- API 文档 dotnet/runtime PR #124248（2026-02 合并）：`IServiceScopeFactory.CreateScope` 的 XML 注释补写「scope 释放时 **scoped 与 transient** 都会被释放」——即此歧义连官方 API 文档此前都未写清。
-
-**自检：** 只要有 `while` / `Timer` / `foreach` 循环里出现 `GetRequiredService<T>`，且 `T` 可能实现 `IDisposable`，就逐条问：这个实例归哪个 scope？scope 多久释放一次？
+- 禁止 Singleton 直接或间接捕获 Scoped（例如 `DbContext`、`IOptionsSnapshot<T>`）；需要时创建有限 Scope 或使用专用工厂。
+- Singleton 可以捕获 Transient，但必须接受实例被长期持有，并验证状态、并发安全、资源所有权与释放时机。不得假设每次方法调用会重新注入。
+- `IOptions<T>`、`IOptionsMonitor<T>`、`ILogger<T>` 可用于 Singleton；typed HTTP client 不应被 Singleton 长期捕获，见 HTTP 小节。
+- 排查解析失败时检查服务注册、依赖链、作用域与构造函数选择。
 
 ## 2. Options（强类型配置）
 
@@ -159,7 +74,10 @@ public sealed class PollingService(IServiceProvider provider) : BackgroundServic
 public sealed class OrderApiOptions
 {
     public const string SectionName = "OrderApi";
-    public string BaseUrl { get; set; } = string.Empty;   // Options 类需 public 读写属性 + 无参构造
+    [Required, Url]
+    public string BaseUrl { get; set; } = string.Empty;
+
+    [Range(1, 300)]
     public int TimeoutSeconds { get; set; } = 15;
 }
 ```
@@ -171,27 +89,29 @@ builder.Services.AddOptions<OrderApiOptions>()
     .ValidateOnStart();   // 配置错误在启动即失败，而非首次使用
 ```
 
+此例使用 `System.ComponentModel.DataAnnotations` 与 `Microsoft.Extensions.Options.DataAnnotations`。默认 Options 工厂要求公开无参构造，绑定通常使用公开可写属性。`ValidateOnStart()` 由实际启动的 Host 触发，使用裸 `ServiceCollection` 时应显式验证或在验收中解析 `Value`。
+
 选择哪个接口：
 
 | 接口 | 生命周期 | 是否热更新 | 用于 |
 |------|----------|-----------|------|
-| `IOptions<T>` | Singleton | 否 | 启动后不变的配置（连接串、密钥） |
-| `IOptionsSnapshot<T>` | Scoped | 每请求 | 请求级/可重载配置、命名选项 |
-| `IOptionsMonitor<T>` | Singleton | 实时 + `OnChange` | 单例中读实时配置、特性开关 |
+| `IOptions<T>` | Singleton | 首次读取后缓存 | 默认名称的固定配置 |
+| `IOptionsSnapshot<T>` | Scoped | 每个 Scope 按名称首次读取并缓存 | 在工作单元内保持一致，可读取命名选项 |
+| `IOptionsMonitor<T>` | Singleton | 变更令牌触发重载及 `OnChange` | 单例读取当前值或命名选项 |
 
-`IOptions<T>.Value` 是启动时冻结的快照；需要热更新时用 Snapshot/Monitor。
+需要重载时确认配置提供程序或选项变更令牌支持通知。JSON 可用 `reloadOnChange`，其他来源按各自能力配置。Scoped 的解析约束见第 1 节。
 
-> 桌面/控制台没有框架自动开的 scope：`IOptionsSnapshot<T>` 是 **Scoped**，从根容器解析会抛 `Cannot resolve scoped service from root provider`，基本不可用。`IOptionsMonitor<T>` 要热更新还得自己把设置文件挂成 `reloadOnChange` 的 `IConfiguration` 源——用户设置别往这条路上走。
-
-**Options 属于应用级装配层**：进程级、随应用装配、全应用共享，**与用户侧设置无关，与 MVVM 无关**——用户可编辑的设置由可通知的配置模型承载，不要塞进 Options。
+按项目约定，Options 承载应用装配所需的配置。用户可编辑设置用具备界面通知、暂存与落盘语义的模型。`OnChange` 的订阅所有权按第 1 节处理。
 
 ### 用户设置的载体（桌面/客户端必读）
 
-用户可编辑的设置**不走 Options**，用「可通知配置模型 + 配置文件封装」：配置模型是 `ObservableObject` + 偏属性（只有确实需要通知时才上 `[ObservableProperty]`，见 `mvvm-communitytoolkit.md`），外面套一层负责加载/落盘/变更即存的封装。封装至少要给到这几件事，缺一件就是自己重造轮子：
+用户可编辑设置使用配置模型与项目的配置文件封装。需要界面感知变更的属性使用 `ObservableObject` 与 `[ObservableProperty]` 偏属性，详见 `mvvm-communitytoolkit.md`。封装负责加载、保存和结束时清理：
 
-- **落盘**：序列化到用户可写目录，写失败**不静默**（事件或日志，见红区 2）
-- **变更即存**：可合并落盘（防抖），而不是每次 setter 都同步写盘
-- **释放边界**：停掉计时器并写出待写变更
+- **落盘**：序列化到用户可写目录，写失败**不静默**（事件或日志，见异常处理规范）
+- **按生效模式保存**：立即生效可合并落盘，应用后生效只保存已提交值
+- **释放边界**：若有延迟保存，先停止安排新写入，再完成待保存的已提交变更
+
+重要配置或数据文件要求中断后保留可用版本时，优先用项目已有的安全保存能力。自行实现时在目标同目录完整写入暂存文件，再用文件系统支持的原子替换或重命名发布。若需承受断电，另核对目标平台对数据与目录更新的持久性保证。多写入者按契约串行化读改写，或通过能原子检测版本冲突的提交机制防止旧值覆盖。按实际风险验证写入或发布失败后能重读上一份可用文件，以及并发保存结果。
 
 **界面绑哪个属性，看生效时机，不存在默认值：**
 
@@ -200,7 +120,7 @@ builder.Services.AddOptions<OrderApiOptions>()
 | 改完**立即生效**（选中即变色、勾选即开关） | 直接绑生效值，变更即存 |
 | 改完**点应用/保存才生效**，取消要整体丢弃 | 绑暂存副本，保存时一次性提交、取消时丢弃 |
 
-两点前提：**取消 = 从已提交值整体重建**，不要逐字段回滚（新增字段会漏）；配置对象会在加载/保存时被整体替换，**订阅变更要用封装层暴露的配置级事件**，手写订阅内层对象的 `PropertyChanged` 会在替换后静默失效。
+取消时从已提交值整体重建暂存副本。若封装会替换配置实例，优先订阅封装提供的配置级事件，或在实例替换时重新绑定并解绑旧实例。
 
 > **桌面客户端（WPF / Avalonia / WinForms 等）装了 `Common`（`Common.Wpf`）的项目，配置一律走 `ConfigBase<T>` + `AllConfig` 聚合入口，没有例外**——`ConfigBase<T>` 是库提供的配置封装，`AllConfig` 是项目自建的聚合入口（注册成单例）。**用户设置与基础配置（连接串、端点这类）都用它**，不要另外引入 Options 或自建存储层。
 >
@@ -222,13 +142,14 @@ public sealed class OrderService
 - 注入 `ILogger<T>`，**不要** `Console.WriteLine`，也不要在业务代码里依赖 Serilog/NLog 等具体实现（在组装点接入 provider）。
 - 用**结构化占位符**（`{OrderId}`），不要把值拼进消息字符串——否则无法按字段检索。
 - 级别：`Trace/Debug` 诊断、`Information` 业务里程碑、`Warning` 可恢复异常、`Error` 需关注的失败、`Critical` 致命。
-- 记录上下文与异常对象：`_logger.LogError(ex, "... {Id}", id)`。
+- 记录必要的诊断上下文与异常：`_logger.LogError(ex, "... {Id}", id)`。将日志发送给共享接收方前按第 9 节检查字段和异常信息。
+- 高频数据优先用聚合、限频或采样控制诊断量，持续写入时限制接收方的缓冲和保留量。保留关键故障及必要的定位上下文。
 
 ## 4. HttpClient / `IHttpClientFactory`
 
-`new HttpClient()` 长期持有会导致 **DNS 不更新**；频繁 `new` 会导致 **端口耗尽（TIME_WAIT）**。
+`HttpClient` 在创建连接时解析 DNS。长期复用连接需配置连接更新策略，按请求反复创建和释放独立连接池会增加端口耗尽风险。
 
-两种推荐做法（.NET 5+）：
+按目标版本选一种策略：
 
 1. **`IHttpClientFactory` typed client（首选）**：
    ```csharp
@@ -239,52 +160,93 @@ public sealed class OrderService
        http.Timeout = TimeSpan.FromSeconds(opt.TimeoutSeconds);
    });
    ```
-   - typed client 是 **Transient**，工厂池化底层 `HttpMessageHandler`（默认 2 分钟）以复用连接并响应 DNS 变化。
-   - **不要**把 typed client 捕获进 Singleton（会阻止 handler 轮换）。Singleton 里应注入 `IHttpClientFactory` 并 `CreateClient()`。
+   - typed client 是 **Transient**。工厂默认以 2 分钟为 handler 生命周期，新建客户端时可以取得轮换后的 handler。
+   - Singleton 需要此类客户端时，注入 `IHttpClientFactory`，按操作调用 `CreateClient("已配置的名称")`。持有同一个 typed client 无法取得轮换后的 handler。
+   - 工厂为 handler 使用独立的 DI Scope；不要在池化 handler 中缓存请求级身份、令牌或 Scoped 状态。按请求将值传给 `HttpRequestMessage`，或使用不参与池化的外层 handler。
 2. **长生命周期 client + `PooledConnectionLifetime`**：`static`/Singleton client，设 `SocketsHttpHandler.PooledConnectionLifetime`（如 2 分钟）。
 
-- 需要重试/熔断/超时：`.AddStandardResilienceHandler()`（`Microsoft.Extensions.Http.Resilience`），**只加一个** resilience handler，不要叠加。
-- 需要 cookie 的场景慎用工厂（handler 池化会共享 `CookieContainer`）。
+- 需要重试、熔断或超时时，可用 `.AddStandardResilienceHandler()`（`Microsoft.Extensions.Http.Resilience`）。为同一客户端配置一套管线。默认重试覆盖所有 HTTP 方法，重试会产生副作用的操作前验证幂等性，否则按操作关闭重试，例如 `options.Retry.DisableForUnsafeHttpMethods()`。
+- 依赖 Cookie 会话时，默认选用第二种策略，为每个需要隔离的会话拥有独立的 handler 和 `CookieContainer`。工厂池化会在复用同一 handler 的客户端间共享容器，轮换时也会丢失其中的 Cookie。
 
 ## 5. 异常处理
 
 - 异常表达**真正异常**，不作普通控制流。
 - 只捕获**能处理**的异常；否则 `throw;` 继续向上（用 `throw;` 而非 `throw ex;`，保留堆栈）。
 - 不要 `catch (Exception) { }` 静默吞掉；不要无意义地捕获后重新包装。
+- 修复实际失败路径，并保留能重现和定位问题的反馈。禁止通过关闭相关检查或诊断、吞掉异常、伪造数据或成功结果、绕过失败路径来掩盖缺陷。业务契约允许降级时，保留可辨识的降级状态并验证恢复条件。
 - 补上下文时保留内部异常：`throw new WeatherGatewayException("调用失败", ex);`
-- 区分“调用方取消”与“超时”：
+- 按实际 API 合约区分调用方取消与超时。现代 .NET（5+）`HttpClient.SendAsync` 的超时可表现为封装 `TimeoutException` 的 `OperationCanceledException`；韧性策略自己的超时可能抛 `TimeoutRejectedException`。不要把所有 `TaskCanceledException` 都归类为超时。
   ```csharp
   catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } // 主动取消
-  catch (TaskCanceledException ex) { /* 超时 */ }
+  catch (OperationCanceledException ex) when (ex.InnerException is TimeoutException)
+  {
+      throw new TimeoutException("天气服务请求超时。", ex);
+  }
   ```
-- 用异常过滤器 `when` 而非在 `catch` 里 `if` 判断。
-- 边界层（Controller/中间件/UI）统一映射为响应或用户提示；内部层只负责抛。
+- 按条件选择是否捕获时使用 `when`。边界层（Controller、中间件、UI）将故障映射为协议结果或用户提示；履行恢复、补偿或补充上下文的内部层也可处理异常。
 - **不要每层都 `catch` + 记日志 + `throw`**：同一异常被反复记录，日志噪音且丢失“谁真正处理了”的信号。异常只在**能处理或需要补充上下文**的层捕获并记录一次。
 
 ## 6. async / await
 
-- I/O 绑定一律 `async/await`；库代码用 `ConfigureAwait(false)`（需要回到 UI 线程的代码除外；ASP.NET Core 无同步上下文，`ConfigureAwait(false)` 非必需）。
-- 禁止 `.Result` / `.Wait()`（死锁 + `AggregateException`）。
-- 禁止 `async void`；仅**框架回调 / override**（WPF `OnStartup`/`OnExit`、WinForms 事件等签名不可改的框架回调，本质同事件处理器）例外。
-- 公开异步方法接受 `CancellationToken` 并向下传递：
+- I/O 使用真正的异步 API。通用库内部无需恢复调用方上下文时，优先 `ConfigureAwait(false)`；UI 更新须在 UI 线程执行。ASP.NET Core 默认不提供自定义 `SynchronizationContext`。
+- 异步路径禁止 `.Result`、`.Wait()` 或 `GetAwaiter().GetResult()` 阻塞，沿调用链传递 `Task`。同步入口需要异步退出时，按 `app-composition.md` 选择可完成等待的宿主边界。
+- 禁止 `async void`，仅框架要求 `void` 且允许延后完成的事件/回调例外。此类回调等待返回 `Task` 的主体并处理错误；需要在停用或退出时等待的工作还应交由所有者跟踪。同步退出通知不会等待 `async void` 后半段。
+- 可取消的异步操作接受 `CancellationToken` 并向下传递：
   ```csharp
   public async Task<IReadOnlyList<Order>> GetAsync(CancellationToken ct = default)
   ```
-- 不要 `Task.Run` 包装同步 CPU 工作来“假装异步”。
+- CPU 工作默认保持同步；为保持 UI 响应可在 UI 适配层显式卸载 CPU 工作，完成后回到 UI 线程更新状态。服务器不靠 `Task.Run` 提高同步 I/O 的吞吐。
+
+### 异步任务所有权
+
+- 默认由调用方等待 `Task`，并在可处理的边界观察异常。启动的任务若需要越过当前调用，由宿主、窗口或组件中明确的所有者接管。保留可等待的任务或交给已有工作队列，落实异常观察、停止条件和在途工作清理。`_ = SomeAsync()` 本身不具备这些语义。
+- 后台工作使用自身有效的依赖和 Scope。请求返回、窗口关闭或组件停用后，后台工作仍可能运行。通过独立工作单元传递必要数据，避免持有请求对象、作用域服务或已失效的视图。
+- `WaitAsync` 超时或其等待令牌取消只改变该次等待的结果。若要提前停止，将取消传给实际操作并等待它终止。由宿主或组件所有者确定关闭时限。时限已到且工作未结束时，报告关闭未完成、停止接收新工作。进程继续运行时保留任务及其所用资源，直到既定所有者收尾。
+
+### 并发决策
+
+| 触发条件 | 处理与验收 |
+|---|---|
+| 多个入口可能读写同一状态 | 先用独立状态、不可变快照或单一所有者隔离。确需共享时列出谁可以访问、哪些读改写组成一个操作；单值原子更新可用 `Interlocked`，多字段不变量选择同一串行化边界。用两个受控执行路径测试结果和不变量 |
+| 线程安全集合内存在检查后写入或跨键更新 | 使用与契约匹配的原子操作，复合更新须覆盖整个不变量。`ConcurrentDictionary.GetOrAdd` / `AddOrUpdate` 的工厂委托可能多次执行，不能将需要一次性完成的副作用放在其中 |
+| 周期回调、按钮、事件或定时器可能重复启动 | 先决定拒绝、串行排队、合并或允许重叠。`System.Threading.Timer` 回调可能重叠。允许合并错过的节拍时，可由单个 `PeriodicTimer` 消费循环等待本轮工作；需跨进程防重复则由共享持久化边界保证。验证慢于节拍与停止时的行为 |
+| 持续接收使积压或保留的数据可能一直增长 | 给队列、缓存和历史集合设容量或保留边界。按契约选择生产者等待、拒绝、合并、丢弃或淘汰，必达数据不得静默丢弃。让消费持续慢于接收，验证上限和超限行为 |
+| 确需在 `await` 前后占有同一进程内排他权限 | 可使用 `SemaphoreSlim(1, 1)`，在 `try` 之前等待成功，再在 `finally` 归还许可。超时重载未取得许可时不得归还。避免持有许可向外部回调或重入同一门闩。对象停用时，其所有者先阻止新调用，等待使用者和等待者退出，再 `Dispose` 信号量。验收取消等待和执行异常两条路径 |
+| 旧请求可能晚于新请求完成 | 明确最后一次请求生效或其他顺序。通过请求版本或标识在提交结果前确认仍有效，取消旧请求可节省工作。版本检查和更新在同一串行边界执行，UI 使用 Dispatcher。让新请求先完成、旧请求后完成以验证 |
 
 ## 7. 数据访问边界
 
-- 业务/应用逻辑不直接依赖 `SqlConnection`、具体 SQL、ORM 细节；通过明确边界接入。
-- EF Core `DbContext` 默认 **Scoped**；注册为 Singleton 的服务不得直接注入它（captive dependency）。后台服务里用 `IServiceScopeFactory` 建 scope 再解析。
-- 仓储不是必需品：ORM 已提供工作单元/查询抽象时，一对一转发的 `IRepository` 只增加跳转。**只有需要隔离实现、替换、或测试接缝时才引入。**
+- ORM 放在哪个边界见 `design-principles.md` 的「数据访问」。以下规则适用于该边界中的查询、跟踪和保存，不依赖固定分层或包装接口。
+- EF Core `DbContext` 默认对应短生命周期工作单元，不登记为全局 Singleton。立即等待其异步操作完成；并行工作单元各用独立上下文。窗口或编辑会话确实是一个有明确终点的编辑工作单元时，数据访问边界可在该会话持有上下文。串行访问，限定跟踪对象范围，明确如何处理陈旧数据与保存冲突，在会话结束且相关操作完成后释放。长期打开且持续处理独立操作的窗口按操作创建上下文。
+- `AddDbContext` 默认 Scoped，可用于与工作单元对齐的 Web 请求或应用作用域。桌面与后台任务采用此注册时在合适的入口创建有限 Scope。
+- 桌面独立数据库操作优先 `AddDbContextFactory<TContext>`，注入 `IDbContextFactory<TContext>`，每个工作单元 `await using var db = await factory.CreateDbContextAsync(ct);`。工厂默认 Singleton，配置和依赖也须适合 Singleton。依赖 Scoped 的租户等配置时，显式选择适当工厂生命周期并在相应 Scope 内解析，或通过工厂传入操作所需数据。调用方释放 `CreateDbContext*` 创建的上下文。另从 DI 解析 `TContext` 时按容器所有权处理，`AddDbContextFactory` 也提供该便利注册，默认 Scoped。
+- `SaveChangesAsync` 不结束生命周期。提供程序支持事务时，一次保存默认原子提交。跨多次保存需要统一原子性时显式划定事务；启用执行重试策略时通过该策略执行整个事务单元。只读查询按需 `AsNoTracking`。
+- 不依赖 GC 代替确定性释放。不为使用 EF Core 强制整个应用采用 Scoped。
+
+### 数据一致性
+
+- 读取后按旧值修改可能覆盖并发写入。按业务选择原子条件更新、并发令牌或事务隔离；处理受影响行数或并发冲突，按语义返回冲突、重新读取后重算或合并。避免把旧值直接重放到最新记录。
+- 「先查无记录、再新增」不能单独保证唯一。让数据库约束落实唯一性及适合在数据库保证的不变量。EF Core `SaveChanges` 的插入唯一冲突通常是 `DbUpdateException`，按内部提供程序异常与错误码识别，避免将它按 `DbUpdateConcurrencyException` 或一般可重试故障处理。
+- 将需要一同成功的数据库修改放在同一事务边界。文件、消息和 HTTP 副作用通常不受该事务回滚。明确提交失败、外部调用失败及结果不明时如何恢复。需要可靠投递时可将待投递记录与业务数据同事务保存，再由独立工作重试。重试写入时使用能在持久化边界去重的稳定操作标识或等价幂等约束；确认执行策略重放范围内的副作用也可安全重放。
+- `ExecuteUpdate`、`ExecuteDelete` 或直接 SQL 不会同步 EF Core 已跟踪对象，也不会由 `SaveChanges` 自动合并事务与并发检查。若混用，隔离上下文或显式协调事务、并发条件和跟踪状态，再保存。刷新前处理本地待提交的改动，避免用旧跟踪值覆盖直接更新。
+- 验收覆盖实际风险：两个工作单元修改同一行、竞争创建相同唯一键、重复调用及中途故障，选用真实目标数据库或项目使用的关系型提供程序。
 
 ## 8. 可测试性
 
 - 时间：注入 `TimeProvider`（现代 .NET），测试用 `FakeTimeProvider`，不要到处 `DateTime.Now`。
-- 外部 IO：抽象为接口，通过 DI 隔离。
+- 外部 I/O 接缝按 `design-principles.md` 选择。查询翻译、约束及事务等真实提供程序行为不能由替身替代验证。
 - 不要为测试给生产代码加特殊入口；设计本身应可测试。
 
-## 9. 现代 .NET 优先（按需）
+## 9. 输入与安全边界
+
+- **入口与授权**：在 HTTP、文件、消息等信任边界校验外部输入的格式、类型、大小与允许值。资源授权以可信身份、请求操作和实际资源为准，涉及多租户时同时限定租户。读取与写回使用一致的权限边界。对象保护自身业务不变量，内部调用沿用已验证的契约。
+- **SQL**：优先使用查询 API 或参数化命令。参数承载数据值。列名、排序和其他动态结构使用已知选项到固定表达式或标识符的映射，禁止拼接原始输入。EF Core `FromSql`（7.0+）或 `FromSqlInterpolated` 保留插值参数化。使用 `FromSqlRaw` 时将值作为参数单独传入，避免先把外部值插入普通 SQL 字符串。
+- **文件与归档**：受控目录内读写时，以该根规范化路径并校验目录边界。归档用受控的解压目录，限制实际展开字节、条目数和覆盖策略。考虑目录链接、重解析点与路径检查期间的外部修改，拒绝越界条目。解压失败时清理暂存的部分结果。
+- **敏感信息**：凭据通过项目认可的秘密来源提供。日志、异常、配置示例与客户端响应对令牌、连接密钥、完整敏感负载和不必要的个人数据使用最小披露，按需脱敏；共享环境不要开启 ORM 敏感数据日志。
+- **反序列化与 TLS**：不可信数据反序列化到明确输入类型，按契约验证字段。多态仅允许预先确定的类型，不按输入任意解析 CLR 类型，禁用 `BinaryFormatter` 等不安全反序列化机制。HTTPS 保留证书和主机名验证；开发或内网使用受信任的证书或 CA。
+- 验收适用的拒绝路径，检查被拒请求未写入、未越界，且响应及日志没有泄露敏感值。
+
+## 10. 现代 .NET 优先（按需）
 
 `record` / `record struct`、`required`、nullable reference types、集合表达式、primary constructor、`System.Text.Json` 源生成、`TimeProvider`。以清晰度和实际需求为准，不为新而新。
 
@@ -296,3 +258,9 @@ public sealed class OrderService
 - Options pattern — https://learn.microsoft.com/dotnet/core/extensions/options
 - IHttpClientFactory — https://learn.microsoft.com/dotnet/core/extensions/httpclient-factory
 - HttpClient guidelines — https://learn.microsoft.com/dotnet/fundamentals/networking/http/httpclient-guidelines
+- HTTP resilience — https://learn.microsoft.com/dotnet/core/resilience/http-resilience
+- EF Core 工作单元及工厂 — https://learn.microsoft.com/ef/core/dbcontext-configuration/
+- EF Core 事务 — https://learn.microsoft.com/ef/core/saving/transactions
+- EF Core 并发、重试与直接更新 — https://learn.microsoft.com/ef/core/saving/concurrency · https://learn.microsoft.com/ef/core/miscellaneous/connection-resiliency · https://learn.microsoft.com/ef/core/saving/execute-insert-update-delete
+- 任务等待与协作取消 — https://learn.microsoft.com/dotnet/api/system.threading.tasks.task.waitasync · https://learn.microsoft.com/dotnet/standard/threading/cancellation-in-managed-threads
+- 不可信输入 — https://learn.microsoft.com/ef/core/querying/sql-queries · https://learn.microsoft.com/dotnet/api/system.io.compression.zipfile.extracttodirectory · https://learn.microsoft.com/dotnet/standard/serialization/binaryformatter-security-guide

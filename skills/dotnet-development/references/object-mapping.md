@@ -6,9 +6,9 @@
 
 ## 默认：零配置，直接映射
 
-Mapster **开箱即用**：同名的同类型成员自动对齐，嵌套对象、集合（`List<T>` / 数组 / 字典 / `IEnumerable<T>` / `IReadOnlyList<T>` 等接口）、record、拍平（`Supervisor.Name` → `SupervisorName`）都自动递归处理。
+先用 Mapster 约定映射匹配可访问的同名成员，包括常见的嵌套对象、集合和 positional record。构造器、成员形状或查询提供程序超出约定时，再为该映射补配置并验证。
 
-### 拍平的边界（实测）
+### 拍平的边界
 
 「拍平」指目标成员名 = 源上一条**属性路径**的拼接，于是看似不对等的两个成员能自动对应上：
 
@@ -22,12 +22,13 @@ staff.Adapt<StaffDto>().SupervisorName;   // "Bob" —— 零配置
 | 情况 | 行为 |
 |---|---|
 | `Supervisor.Name` → `SupervisorName` | ✅ 自动（多级同理：`A.Supervisor.Name` → `ASupervisorName`） |
-| 路径中途为 `null` | ✅ 得到 `null`，不抛异常 |
-| 目标同时有 `SupervisorName` 同名字段与拍平候选 | ✅ 精确同名优先 |
+| 路径中途为 `null` | 对象映射会处理此路径，目标得到对应默认值；投影单独验证提供程序的空值语义 |
+| 源有同名的 `SupervisorName` 成员，也有 `Supervisor.Name` | 精确同名优先 |
 | 集合元素内的拍平（`Members[0].SupervisorName`） | ✅ 自动，无需为元素类型单独配 |
-| 下划线/其它命名（`supervisor_name`） | ❌ 只按 PascalCase 路径拼接匹配，不命中 |
+| 路径分隔符与大小写 | 默认按成员原有大小写匹配，`Supervisor_Name` 也可命中；`supervisor_name` 需另配命名策略或显式映射 |
 | 反推（`SupervisorName` → `Supervisor.Name`） | ❌ 正向才自动；反向要显式 `.Unflattening(true)` 或 `.TwoWays()` |
-| 计算字段（`MemberCount = Members.Count`） | ❌ 拍平只做**属性路径**拼接，不推表达式；这类仍要 `.Map` |
+| `Members.Count` → `MembersCount` | 源集合类型的 `Count` 是可访问属性时可按路径匹配 |
+| `Members.Count` → `MemberCount`，或需要 `Count()` / 运算 | 显式 `.Map`，名称对不上或需要表达式 |
 
 所以**绝大多数实体 → DTO 转换不需要写任何配置**：
 
@@ -37,7 +38,7 @@ return mapper.Map<ProductDto>(product);
 return mapper.Map<List<ProductDto>>(products);
 ```
 
-**只有在「目标的某个成员无法从同名同类型源成员取到值」或「要改变默认行为」时才写配置。** 先判默认映射够不够，不够再加一条；不要先建配置类再把默认行为抄一遍。
+只有约定不能产生预期结果，或需要改变默认行为、纳入显式校验时，才增加配置。
 
 **不需要写的**（写了只是噪音，还会把旧拼写钉死在配置里）：
 
@@ -52,15 +53,15 @@ return mapper.Map<List<ProductDto>>(products);
 | 触发条件 | 配置 |
 |---|---|
 | 目标成员要**计算/拼接**（`FullName = First + " " + Last`、`LineCount = Lines.Count`） | `.Map(d => d.FullName, s => s.FirstName + " " + s.LastName)`；注意单纯「嵌套属性同名拼接」属拍平、不用配，但**含表达式/方法调用**的不算拍平 |
-| 成员**改名**（`Sku` → `Code`）或类型不同 | `.Map(d => d.Code, s => s.Sku)` |
+| 成员改名（`Sku` → `Code`）或默认类型转换不符合契约 | `.Map(d => d.Code, s => s.Sku)`，按需指定转换 |
 | 要**忽略**目标上的可写成员（不接收该值） | `.Ignore(d => d.X)` |
 | 要锁成**白名单**（只映射显式声明的成员） | `.Map(...)` 逐条 + `.IgnoreNonMapped(true)` |
 | 按源**条件**取值 | `.Map(dest, src, cond)` 多段，默认段放最后；条件命中时想跳过用 `IgnoreIf` |
-| 目标只有**构造器 / record / 只读属性** | `.MapToConstructor(true)` 或 `.ConstructUsing(s => new D(...))` |
+| 默认构造器匹配不满足需求 | `.MapToConstructor(true)` 或 `.ConstructUsing(s => new D(...))`；普通只读属性须由构造器等实际写入路径赋值 |
 | 需要**双向**映射 / 反向 unflatten | `.TwoWays()`（**必须在后续 `.Map(...)` 之前调用**）/ `.Unflattening(true)` |
 | 映射**之后**还要补一步 | `.AfterMapping((src, dest) => ...)`；**注意投影路径会静默跳过它**，线上路径要另行显式处理 |
-| DTO → 实体只覆盖**有值字段** | `.IgnoreNullValues(true)` |
-| 带导航属性的实体**写回** | `.EntityFromContext(db)`（`Mapster.EFCore`） |
+| DTO → 实体时约定 `null` 表示不修改 | `.IgnoreNullValues(true)`；缺省和显式 `null` 含义不同时须保留字段存在性 |
+| 写回时有意按主键复用 EF 实体 | 基础设施内可用 `.EntityFromContext(db)`，见下方限制 |
 | 映射里要用**注入的服务** | `MapContext.Current.GetService<T>()` + `ServiceMapper` |
 
 转换里出现**业务决策**（按状态折算金额、按等级改折扣、合并多来源算指标）时，那不是映射配置的事——放进具名对象，配置只做同构搬运。
@@ -68,7 +69,7 @@ return mapper.Map<List<ProductDto>>(products);
 ## 硬规则：不手写逐属性赋值
 
 ```csharp
-// ❌ 逐属性赋值：新增/改名一个属性就静默漏掉，编译、审查、日常测试都发现不了
+// 避免逐属性搬运 DTO。
 return new OrderSummaryDto
 {
     Id = order.Id,
@@ -83,26 +84,20 @@ return mapper.Map<OrderSummaryDto>(order);
 
 同样禁止：`query.Select(o => new OrderDto { Id = o.Id, ... })` 逐字段拷贝、为每一对类型手写 `OrderMapper` / `ToDto()` 静态类。
 
-### 常见辩解
+计数、匿名聚合等查询表达式可以直接写 LINQ。返回 DTO 契约时用 Mapster 管理成员映射，并通过目标成员校验或契约测试检查漏字段。调用领域行为与维护不变量属于业务操作。
 
-| 辩解 | 事实 |
-|---|---|
-| 「手写有编译期检查，Mapster 改名会静默」 | 手写只检查**名字拼写**，不检查**漏字段**：给 DTO 加一个成员，编译器不会要你回去补赋值，那个字段就一直是默认值。想拿回这道保护，见「可选加固」——`RequireDestinationMemberSource` 把它变成启动期异常。 |
-| 「就三四个字段，手写更快」 | 字段数是变化的输入；今天 4 个、明天 9 个，而漏掉的那一个不报错、不报警。 |
-| 「多写一个配置类更清楚」 | 纯同构类型对不需要配置：配置只承载**偏离约定**的部分，否则等于把默认行为抄一遍。 |
-| 「`Adapt` 走反射，性能差」 | 映射由表达式树编译成委托并缓存，还可在启动时 `Compile()` 预热；性能不是手写的理由。 |
-| 「这次只是投影几个字段，不算映射」 | 判据是**输出是不是某个 DTO / 契约类型**：是，就走映射；连 DTO 都不产出（计数、匿名聚合）才不配。 |
+## 选哪个 API：先分清三种场景
 
-## 选哪个 API
+普通对象映射、只读投影、写回的风险边界不同，先选场景再选 API：
 
-| 源的状态 | 用法 |
-|---|---|
-| 已物化（实体实例、`List<T>`） | 注入 `IMapper`：`mapper.Map<TDest>(src)` / `mapper.Map<List<TDest>>(list)` |
-| 写回已存在的对象 | `mapper.Map(src, dest)`（就地写，返回同一个实例） |
-| 仍是 `IQueryable` | `query.ProjectToType<TDest>(config)` 后 `ToListAsync()`，只取需要的列 |
-| 映射需要注入的服务 | `MapContext.Current.GetService<T>()`，需配合 `ServiceMapper` |
+| 场景 | 源的状态 | 用法 | 边界 |
+|---|---|---|---|
+| **普通对象映射**（进程内对象 → DTO） | 已物化（实体实例、`List<T>`） | 注入 `IMapper`：`mapper.Map<TDest>(src)` / `mapper.Map<List<TDest>>(list)` | 走默认约定与配置，禁止手写逐字段搬运 |
+| **只读投影**（查询下推到数据库） | 仍是 `IQueryable` | 过滤和排序后 `query.ProjectToType<TDest>(config)` 再物化，由查询提供程序执行，检查实际生成的查询 | 只读，不参与写回；验证要求见「陷阱」 |
+| **写回**（DTO → 已有实体，源常为不可信输入） | 已有目标对象 | `mapper.Map(src, dest)`，按配置修改/返回目标；EF 跟踪场景要验证实体身份与可写成员 | 字段所有权允许列表 + 授权，业务规则走业务方法与领域不变量，局部更新保留字段存在性（见「陷阱」） |
+| 映射内确需纯计算依赖 | 已物化 | `MapContext.Current.GetService<T>()`，需配合 `ServiceMapper` | 查询投影在物化后再调用依赖 |
 
-**`Adapt` 与 `IMapper` 的差别只在配置来源，不是“哪个能用”**：无参 `src.Adapt<TDest>()` 固定读 `TypeAdapterConfig.GlobalSettings`；`IMapper` 读它自己持有的那个 config 实例。项目**只用约定映射时两者等效**；一旦用了自定义 config 实例，无参 `Adapt` 就拿不到那些自定义规则——派生字段会**静默变成 0/null**，编译期毫无提示。这种情况改用注入的 `IMapper`，或显式传 `src.Adapt<TDest>(config)`。
+无参 `src.Adapt<TDest>()` 使用 `TypeAdapterConfig.GlobalSettings`。默认约定可用这个入口，应用开始处理请求或任务后保持映射配置稳定。采用独立配置时，向 `Adapt`、`BuildAdapter`、`ProjectToType` 传入同一实例，或使用绑定该配置的 `IMapper`。
 
 > 值类型上有个细节：无参 `Adapt<TDest>()` 的签名是 `Adapt<TDestination>(this object? source)`（源码 `TypeAdapter.cs`），源会被装箱；`Adapt<TSource, TDestination>()` 是泛型直传、不装箱。高频映射值类型时用后者。
 
@@ -120,8 +115,8 @@ public sealed class OrderMappingConfig : IRegister
 }
 ```
 
-- **放置在**与目标 DTO 同一层（应用/契约层）。Domain 不引用 DTO，映射配置也不放进 Domain。
-- **组装**（组合根，只做一次）：
+- 在同时可见源与目标的边界配置映射。可以与目标 DTO 一同放置，只要符合现有依赖方向。需要 ORM 的写回配置归数据访问边界。
+- 组合根一次性组装。下例的普通 Mapper 只持有定稿配置，且映射规则可并发执行，适合在此注册为 Singleton：
 
 ```csharp
 using Mapster;
@@ -131,15 +126,13 @@ var mapConfig = new TypeAdapterConfig();
 mapConfig.Scan(typeof(OrderMappingConfig).Assembly);   // 或 Apply(register...)
 
 builder.Services.AddSingleton(mapConfig);
-builder.Services.AddScoped<IMapper>(sp => new Mapper(sp.GetRequiredService<TypeAdapterConfig>()));
+builder.Services.AddSingleton<IMapper>(sp => new Mapper(sp.GetRequiredService<TypeAdapterConfig>()));
 ```
 
-- 配置里需要**注入服务**（`MapContext.Current.GetService<T>()`）时，必须换成 `Mapster.DependencyInjection` 的 `AddScoped<IMapper, ServiceMapper>()`：只有 `ServiceMapper` 会把 `IServiceProvider` 塞进映射上下文。用普通 `Mapper`（含 `AddMapster()` 的默认注册）时调用 `GetService<T>()` 会**直接抛 `InvalidOperationException`**（"Mapping must be called using ServiceAdapter"），不是返回 null。
-- `ServiceMapper` 的构造函数是 `(IServiceProvider, TypeAdapterConfig)`——**`TypeAdapterConfig` 必须先注册进 DI**（`AddSingleton(mapConfig)`），否则解析 `IMapper` 时就失败。这一点与 `AddMapster()` 不同，后者自带 `GlobalSettings`。
-- 取了服务就**不能再用投影**：`ProjectToType` 要把映射翻译成 SQL，`GetService`/方法调用翻译不了，实测会抛 `InvalidOperationException`（"Mapping must be called using ServiceAdapter"）——不是静默降级。需要服务参与时，物化之后再 `mapper.Map`，或把该字段排除在投影外再补。
-- `AddMapster()` 精确等价于 `AddTransient<IMapper, Mapper>()`：只注册 `Mapper`（Transient、绑定 `TypeAdapterConfig.GlobalSettings`），**不**注册你的 config 实例，也**不**提供 `ServiceMapper` 的服务注入能力。用了自己的 config 就必须自己注册 `IMapper`。
-- 配置只在启动期构建一次：不要在业务方法里 `new TypeAdapterConfig()`，也不要每次调用时 `Fork` 出新配置（`Fork` 带缓存，但按调用点生成键，散用等于持续制造配置）。**`Compile()` 之后并非不能改**——`NewConfig`/`ForType` 会清掉该类型对的已编译缓存，新规则正常生效；但「先 `Compile` 再改」等于把配置校验拆成两半，`Compile` 的意义就没了，所以配置应当在 `Compile()` 之前定稿。
-- **配置按类型对生效，不随父类型传递**：父类型配了 `PreserveReference` / `MaxDepth` 等设置，子类型要同样的行为得单独配。
+- 普通 `Mapper` 按使用边界选择注册生命周期。核对目标版本 `AddMapster()` 的注册行为。若只注册 Transient `IMapper` → `Mapper`，有显式配置时 Microsoft DI 可选择 `Mapper(TypeAdapterConfig)`，否则使用无参构造和 `GlobalSettings`。需要明确配置来源时用显式工厂注册。
+- 优先在调用方显式注入计算依赖。确需在 Mapster 表达式内取纯计算依赖时，用 `Mapster.DependencyInjection` 的 `ServiceMapper(IServiceProvider, TypeAdapterConfig)`，显式注册配置、按所注入服务选择生命周期并保证有效 Scope。`MapContext.Current.GetService<T>()` 限这类映射适配配置，依赖解析原因写入 XML 注释。业务代码通过显式依赖协作，查询投影不调用这一路径。
+- 在组装点完成配置，再编译或发布给调用方。`NewConfig` 替换已有类型对，`ForType` 取现有规则，不能假定会清理已编译缓存。需要隔离规则时构建独立配置；使用 `Fork` 前核对缓存键与配置复用边界。
+- 区分派生类型映射与嵌套成员映射。Mapster 默认允许源类型隐式继承映射规则，目标隐式继承默认关闭。父对象的类型对规则也不会自动覆盖所有嵌套类型对；有需要时显式配置并测试。
 
 ## 常用配方
 
@@ -148,8 +141,8 @@ builder.Services.AddScoped<IMapper>(sp => new Mapper(sp.GetRequiredService<TypeA
 | 拼接/派生字段 | `.Map(d => d.FullName, s => s.FirstName + " " + s.LastName)` |
 | 嵌套属性拼到目标同名（拍平） | **不用写**：`Supervisor.Name` → `SupervisorName` 自动；反向才需 `.Unflattening(true)` |
 | 不暴露内部字段 | 目标 DTO 不声明该属性即不映射；要锁成白名单则 `.IgnoreNonMapped(true)` + 显式 `.Map` |
-| 更新实体（只覆盖有值字段） | `config.NewConfig<Dto, Entity>().IgnoreNullValues(true)`，再 `mapper.Map(dto, entity)` |
-| 带导航属性的实体写回 | `dto.BuildAdapter().EntityFromContext(db).AdaptTo(entity)`（`Mapster.EFCore`）：按**主键**用 `db.Set<T>().Find(...)` 取已跟踪实体，找不到才 `new`。因此 DTO 必须带上主键，且源类型要能读到该主键值，否则抛 `InvalidOperationException` |
+| 更新实体时 `null` 表示保留 | 对允许写入的成员配置 `.IgnoreNullValues(true)`，再 `mapper.Map(dto, entity)` |
+| 有意启用按主键复用 EF 实体 | 基础设施层用 `dto.BuildAdapter(config).EntityFromContext(db).AdaptTo(entity)`（`Mapster.EFCore`）。源映射须能提供所有主键值，否则表达式构建失败。`Find` 可查库，按目标写回时找不到匹配实体会回退到传入的目标。先校验授权和工作单元中的实体标识，导航仍按业务键同步 |
 | record / 只读构造器 | `.MapToConstructor(true)`，或 `.ConstructUsing(s => new D(s.Id, s.Name))` |
 | 双向映射（含 unflatten） | `.TwoWays()`，**必须在后续 `.Map(...)` 之前调用** |
 | 每次映射的运行时参数 | `poco.BuildAdapter().AddParameters("user", name).AdaptToType<Dto>()` + `MapContext.Current.Parameters["user"]` |
@@ -164,23 +157,23 @@ mapConfig.RequireDestinationMemberSource = true;   // 目标成员必须有来�
 mapConfig.Compile();                               // 校验并预编译
 ```
 
-**前提（容易踩空）：`Compile()` 只遍历已登记的类型对**，纯约定映射没登记就不在校验范围内。想让某对类型被这道保护覆盖，就显式写一行**空配置**：
+`Compile()` 遍历已登记的类型对，验证对象创建和写回。启用 `RequireDestinationMemberSource` 后，未登记类型对在首次映射编译时也会检查成员来源。要将纯约定类型对纳入启动期预编译，显式登记：
 
 ```csharp
-config.NewConfig<Product, ProductDto>();   // 不写 .Map：只把它纳入校验与预编译
+mapConfig.ForType<Product, ProductDto>();
 ```
 
 - 放在组装点（启动即失败）或一条配置校验测试里；`IMapper.Config` 暴露的就是同一个实例。
-- 只想校验部分类型对时用 `Compile` 的定向重载，别为了通过校验把 `Ignore` 撒一遍。
+- 只校验指定类型对可用 `Compile(typeof(Product), typeof(ProductDto))`。投影用 `CompileProjection()` 或目标类型对重载检查表达式构建，再由实际数据库验证翻译与结果。
 
 ## 陷阱
 
-- **映射要纯**：不在配置里查库、发 HTTP、写日志。`AfterMapping` 是逃生口，不是常规手段——实测它在 `ProjectToType` 投影里**不生效**（静默跳过，不报错），需要后处理就放到映射之后显式做。
-- **投影路径**（`ProjectToType`）必须用真实数据库跑一次集成测试：内存测试证明不了“生成的 SQL 正确、结果完整”。官方文档对 EF 场景的 `ProjectToType` 同时给了用法和一条「先物化再投影」的警告，两者冲突时以项目里的集成测试结果为准。
-- **`PreserveReference` 用于投影会直接编译失败**（抛 `CompileException`），这一点比「不支持」更强——它不是静默降级；`MaxDepth` 可在投影中使用，但每层都会生成映射代码，深度别开大。
-- **DTO → 实体写回前先确认字段所有权**：全量 `mapper.Map(dto, entity)` 会连带覆盖本不该改的字段（状态、审计列、内部备注）。只映射允许改的成员，`Ignore` 掉主键、审计列与不在编辑表单里的字段。Mapster 默认连**默认值也写入**：源没带该字段时，实体上的值会被清成 `0`/`null`/空串。
-- **`mapper.Map(src, dest)` 默认整体替换目标上的集合，不做元素级合并**：给已跟踪实体写回时，导航集合会被换成源里的新集合，EF 可能按孤儿规则删掉旧子实体。要保留跟踪身份就 `Ignore` 该导航属性并在服务里按业务键同步（或让集合属性走 `[UseDestinationValue]` / 配置 `UseDestinationValue` 的“清空 + 填充”）。
-- **映射同类型 / 聚合根会触发深拷贝与递归**：环形引用会栈溢出，需要 `PreserveReference` 或 `MaxDepth`，并且要逐类型对配置。
+- **映射要纯**：不在普通映射配置里查库、发 HTTP、写日志。`AfterMapping` 只用于对象映射，`ProjectToType` 不执行该回调。需要后处理时在物化后显式处理。
+- **投影路径**（`ProjectToType`）使用目标数据库测试生成的 SQL 与结果，覆盖空导航等契约边界。若表达式不能翻译，先以 LINQ 过滤并选取需要的标量或中间查询形状，物化后再由 Mapster 生成 DTO。
+- **对象图**：对象映射遇到共享引用或环时，按类型对选择 `PreserveReference`、`MaxDepth` 或裁剪边界 DTO。查询投影不会应用 `PreserveReference`，循环映射选有限深度或调整 DTO 形状，并验证目标提供程序。
+- **外部输入写回先授权，再按字段所有权设允许列表**。由用例确认调用方能修改实际资源及请求字段。使用明确的写入 DTO 或 `.IgnoreNonMapped(true)` 与显式成员配置，保护主键、审计列、状态与并发标记。状态迁移通过领域方法执行。验收拒绝越权和受保护字段被提交的路径。
+- **局部更新保留字段存在性**。没有匹配的源成员时默认跳过；源声明的匹配成员为 `0` 或 `null` 时可能覆盖目标，即使值来自反序列化默认值。契约规定「缺省保留、明确 null 清空」时，保留字段存在性并用 `IgnoreIf` 等规则按存在性跳过。带条件的 `.Map` 无匹配分支时可能写默认值，不能替代跳过规则。分别验证缺省与明确清空。
+- **已跟踪的导航集合按业务键同步**。默认写回可能替换集合，造成关系变化或孤儿删除。`UseDestinationValue` 可以复用集合实例，清空填充也不能保留每个元素的跟踪身份。需要维护身份与领域不变量时，将导航排除在映射之外并由用例协调更新。
 
 ## 自检（看到这些就先改，再解释）
 
@@ -193,7 +186,7 @@ config.NewConfig<Product, ProductDto>();   // 不写 .Map：只把它纳入校�
 
 ## 参考
 
-- 仓库文档根：https://github.com/MapsterMapper/Mapster/tree/master/docs/articles （Basic usages / Configuration / Settings / Packages）
-- DI 与 `ServiceMapper`：`docs/articles/packages/Dependency-Injection.md`；源码 `src/Mapster.DependencyInjection/`
-- EF Core 写回与投影：`docs/articles/packages/EF-6-and-EF-Core.md`
-- 配置校验与编译：`docs/articles/configuration/Config-validation-and-compilation.md`
+- [Mapster 官方文档](https://github.com/MapsterMapper/Mapster/tree/master/docs/articles)
+- [DI 与 ServiceMapper](https://github.com/MapsterMapper/Mapster/blob/master/docs/articles/packages/Dependency-Injection.md)
+- [EF Core 写回与投影](https://github.com/MapsterMapper/Mapster/blob/master/docs/articles/packages/EF-6-and-EF-Core.md)
+- [配置校验与编译](https://github.com/MapsterMapper/Mapster/blob/master/docs/articles/configuration/Config-validation-and-compilation.md)

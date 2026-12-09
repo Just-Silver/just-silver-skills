@@ -5,50 +5,43 @@ description: Use for C#/.NET development tasks, including architecture, implemen
 
 # .NET 开发规范
 
----
-
-# 🛑 开发红区 —— 写代码前先读，命中即停
-
-> **本节优先级高于本文档其余一切内容。** 以下问题会**静默**毁掉生产（内存/句柄只增不减、数据错乱、进程崩溃），而**编译器、常规工具、日常代码审查全都发现不了**——只有上线运行数周/数月后才爆。
->
-> **命中任意一条：立刻停下来修，不要继续往下写。** 下列理由一律无效：「能跑就行」·「应该没事」·「我手动 `Dispose` 了」·「已经跑了几个月都正常」。
-
-| # | 红线 | 为什么致命（静默） |
-|---|------|-------------------|
-| **1** | **从根容器反复解析实现 `IDisposable` 的瞬态对象**（`Singleton` 注入 `IServiceProvider`，在循环 / `Timer` 回调 / 后台服务里 `GetRequiredService`） | 实例被容器**强引用到进程退出**，内存/句柄只增不减。**手动 `Dispose()`、改成工厂注册都救不了**（均已实测）。官方原话：**不要用 `Transient` 注册 `IDisposable`** |
-| **2** | **`catch (Exception) { }` 静默吞异常** | 故障被掩盖、日志无痕，最终在无关的地方以无关的形态爆发 |
-| **3** | **`.Result` / `.Wait()` / `async void`** | 死锁与进程崩溃，通常只在生产并发下才露出（`async void` 仅框架回调 / `override` 这类签名不可改处例外） |
-| **4** | **`HttpClient` 用错**：长期持有却不设 `PooledConnectionLifetime`，或频繁 `new` | DNS 不更新 / 端口耗尽，延迟数小时至数天才爆 |
-
-**红线 1 的官方解法**：**不要用 `Transient` 注册 `IDisposable`**，二选一——让每轮 / 每批工作单元拥有一个**会被释放的 scope**（`IServiceScopeFactory.CreateAsyncScope()`），或用**工厂模式**由消费者释放（`AddTransient(sp => new X())` **不算**工厂模式，仍被追踪）。完整机制、实测数据与逐条改法见 `references/framework-practices.md`「🔴 可释放瞬态被容器强引用」——**命中红线 1 时必须去读它**。
-
-> 本文档下方「其余反模式」表**不重复**本节条目，只收录不会静默致命的耦合/过度设计问题。
+<!-- 职责：个人工程约定、开发红线、参考路由和验收；不写：框架 API 详解或审查记录。 -->
 
 ---
+
+## 开发红线
+
+发现以下错误时先停止沿用该实现，读取 `references/framework-practices.md` 对应小节并修正：
+
+- 根容器或长生命周期 Scope 反复解析短期使用的瞬态对象，且对象或依赖链中有容器拥有的 `IDisposable` / `IAsyncDisposable`，或 Singleton 直接或间接捕获 Scoped。明确所有权与释放边界，使用有限 Scope 或调用方拥有的工厂。
+- 静默吞掉异常或掩盖故障；在异步路径阻塞等待；非必要的 `async void`（框架签名要求的回调除外）。
+- 后台工作无人观察故障，或生命周期结束时仍在使用即将释放的 Scope、订阅或资源。确认谁停止接收、谁等待在途工作、谁负责释放。
+- HTTP 客户端生命周期不当：频繁自行创建连接池或长期持有未配置连接更新的客户端。
+- 将不可信输入直接作为受保护写入、SQL 结构、文件访问路径或可反序列化类型，或无条件跳过 TLS 证书验证。
 
 ## Overview
 
-开发或审查任何 C# / .NET 代码时，默认遵循本规范。最终目标**不是“模式最多”**，而是：
+这是面向 AI Agent 的个人 .NET 工程手册，用于编写、修改或审查 C# / .NET 代码。遵守项目明确要求和本文的工程红线，区分技术限制、个人技术选型与有适用条件的建议。
 
 > **职责清晰、依赖明确、对象内聚、耦合可控、易于测试和演进。**
 
-三条底线：依赖通过**构造函数显式注入**；高层依赖**抽象**而非具体实现；**不为展示架构而制造架构**。
+通过构造函数显式注入依赖。抽象应服务于实际职责、依赖方向、外部边界、替换需求或测试接缝。内部稳定协作者可直接注入具体类型，一个实现也可以支撑有效的边界。
 
-规范对 Web、桌面（WPF/WinForms/Avalonia/MAUI）、控制台、类库、Worker **一视同仁**——“不是 Web”不是省略 DI、退化成静态类和 `new` 依赖的理由。
+同一依赖和所有权规则适用于 Web、桌面、控制台、类库和 Worker。经现有宿主或组装点接入依赖，按应用所需功能选择 Generic Host 或 `ServiceCollection`。
 
 ## 技术栈基线（统一约定，除非项目已明确另选）
 
 - **DI 容器**：一律 **Microsoft.Extensions.DependencyInjection**（经 `Host.CreateApplicationBuilder` / `Host.CreateDefaultBuilder` 或 `ServiceCollection`）；**不引入** Autofac / Unity / Prism 等第三方容器，也不自研容器。
 - **基础设施**：优先 **Microsoft.Extensions.\*** 官方包——`Hosting`、`Configuration.*`、`Options.*`、`Logging.*`、`Http`（`IHttpClientFactory`）、`Http.Resilience`、`Caching.*`、`DependencyInjection`。日志、HTTP、缓存、健康检查都走这些抽象；**配置走项目既有的配置封装**——桌面客户端装了 `Common` 一律用 `ConfigBase<T>` + `AllConfig`，没有该库时应用级配置才用 Options（见 `references/framework-practices.md` 第 2 节）。
 - **MVVM**：一律 **CommunityToolkit.Mvvm**；`[ObservableProperty]` **必须**用 partial property 新写法 `public partial string? Name { get; set; }`，**禁止**旧字段式 `private string? _name;`。详见 `references/mvvm-communitytoolkit.md`。
-- **对象映射**：一律 **Mapster**——实体 / 领域模型 ↔ DTO、API 契约之间**不手写逐属性赋值**。Mapster **开箱即用**：成员同名同类型时零配置（含嵌套、集合、record），**只在需要计算字段 / 改名 / 忽略 / 写回等自定义规则时**才写 `IRegister` 配置。详见 `references/object-mapping.md`。
-- **时间/测试**：时间用 `TimeProvider`；测试用 `Microsoft.Extensions.TimeProvider.Testing`。
-- **服务生命周期**：按**需求**选，不是按偏好——多数容器默认 `Transient`；`Singleton` 的正当理由是「全局共享」或「创建昂贵」（**不要无理由地给无状态服务用 `Singleton`**）；**可释放对象必须有释放边界**（见红区 1 与 `references/framework-practices.md` 第 1 节「DI 生命周期」及其下「可释放对象（`IDisposable`）的归宿」）。
+- **对象映射**：一律 **Mapster**。实体 / 领域模型与 DTO、API 契约之间禁止手写逐属性搬运。先检查 Mapster 默认约定，只配置默认行为无法满足的映射，详见 `references/object-mapping.md`。
+- **时间与测试**：注入 `TimeProvider`，用 `Microsoft.Extensions.TimeProvider.Testing` 的 `FakeTimeProvider` 控制测试时间。现代 .NET 自带 `TimeProvider`，较早目标框架先确认 `Microsoft.Bcl.TimeProvider` 兼容性。
+- **服务生命周期**：按共享范围、状态隔离、并发和释放边界选择。采用 Singleton 时说明长期共享或复用的收益，并验证依赖链，见 `references/framework-practices.md` 的 DI 生命周期。
 
 ## When to Use
 
 - 编写 / 修改 / 审查任意 C# / .NET 代码（含 Web、桌面、控制台、类库、后台服务）
-- 写 / 改 ViewModel、XAML 数据绑定、`ICommand`，或需要在属性变化时联动 UI（**必读** `references/mvvm-communitytoolkit.md`，先看下方「特性速查」定位）
+- 写 / 改视图、ViewModel、绑定、命令与输入校验，或审查相应代码
 - 设计类、服务、模块分层；注册或解析依赖；选择 `Singleton` / `Scoped` / `Transient`
 - **实现一个业务流程 / 用例**（要串起多个服务、带顺序、条件或失败口径）——命中即读下方「归谁」
 - **决定一个行为放对象里还是抽服务**（实体只剩 get/set、规则浮在外部 Service 里）——命中即读下方「归谁」
@@ -60,88 +53,59 @@ description: Use for C#/.NET development tasks, including architecture, implemen
 
 ## 归谁：对象 / 能力服务 / 编排（写任何业务逻辑前先过这一关）
 
-业务逻辑（属性 / 规则 / 流程）该放谁身上，判据只有一条：**它认识哪些状态。** 三类归宿：
+先看**谁拥有要约束的状态**，再看**谁负责完成用例和处理失败**。
 
 | 认什么状态 | 归宿 | 例子 |
 |------|------|------|
 | **只认自己的状态** | 领域对象（方法/属性，非外部过程代码） | `order.Cancel()`、`project.Rename(name)` —— 不写成 `orderService.Cancel(order)` |
-| **只做一件技术事，不认识业务状态** | 业务能力服务 | `IExcelReader.Read(path)`、`IFileStore.Save(...)`、`IPdfRenderer` |
-| **要串≥2 个协作者**（带顺序 / 条件 / 失败口径） | 应用服务（编排） | `ImportOrdersService.ExecuteAsync(path)` |
+| **一项可独立调用的业务或技术能力** | 能力服务 | `IExcelReader.Read(path)`、`IShippingQuote.GetAsync(...)`、`IPdfRenderer` |
+| **用例拥有跨协作者的业务顺序、条件、事务或失败处理** | 应用服务（编排） | `ImportOrdersService.ExecuteAsync(path)` |
 
-**判断顺序**：先问「这个行为能不能只在某个对象自己的状态上完成？」，能就放对象；不能、但只做一件事，就做能力服务；**仍然不能**，说明要串多个协作者，才抽编排。**跳过判断、一律往服务里塞，结果就是贫血模型 + 过程式代码。**
-
-典型用例（导入订单、提交表单、打开配方）通常落在第三类，但**别按名字套**：只有一格对不上就走它对应那一格。
+领域对象可用显式传入的业务值判断自身不变量；涉及其他领域对象但无需 I/O 的业务规则，可由聚合或具名领域策略承载。应用服务负责需要跨边界协调的用例。
 
 | 位置 | 负责 | 禁止 |
 |------|------|------|
-| **入口**（ViewModel / 命令 / 事件处理器 / Controller / 后台循环） | 取输入 → 调那个具名对象**一次** → 按结果更新自身状态 | 自己按顺序调多个服务；自己写跨服务的条件分支与失败回滚；把流程复制进每个入口 |
+| **入口**（ViewModel / 命令 / 事件处理器 / Controller / 后台循环） | 适配 UI、协议与宿主。触发已具名的业务用例时取输入、调用该用例、转换结果 | 自行实现跨服务的业务顺序、条件或回滚；把业务流程复制进各入口 |
 | **应用服务**（编排） | 执行顺序、用例级条件、事务/补偿、失败口径、结果类型 | 重复实现底层服务已有的能力；自己实现本属领域对象的业务规则 |
 | **业务能力服务** | 一项明确、可独立调用的能力 | 一个类塞多个无关能力（`XxxManager` 里 Create/Save/Export/Import/Sync）；把只认对象自身状态的业务规则搬进来 |
-| **领域对象** | 自身状态、不变量与业务规则 | 承担跨对象协作；依赖服务/IO |
+| **领域对象** | 自身状态、不变量及聚合内的规则 | 越过聚合边界进行应用编排；依赖容器或 I/O |
 
 **「建了个类」不等于封装完成**：命名用 `XxxService`/`XxxManager` 却只是把一串 `await` 装起来，既不是能力服务（意图不单一）也不是编排（没有用例语义），只是换了个位置的过程式代码。
 
-**反向闸（同样硬）**：只有**一次同职责转发**（无顺序、无条件、无失败口径）时**不许**为它包一层；没有第二实现与变化点时不抽接口；**实体只要状态与规则、不要服务**。**该抽而不抽**（过程式堆积）与**不该抽而抽**（转发层/接口泛滥/每个实体配一个 Service）是两面，两个方向都要挡。
+仅有同职责转发且无新增契约时，直接调用现有能力。职责或抽象的取舍详见 `references/design-principles.md`。
 
-**构造函数依赖数量不是判据**：入口注入很多协作者未必是错——子视图模型、配置聚合根、宿主抽象都合法占位。判据只看一件事：**有没有跨协作者的顺序 / 条件 / 失败口径被留在了入口里**。长文件同理，除非那份流程确实属于入口。
+根据入口依赖承担的职责判断归属。子视图模型、配置和宿主协作者可由入口组装或使用。用例级业务顺序、条件与恢复策略归用例。
 
-## 路由（MVVM 命中即读；其余按需，不要全读）
+## 参考文件加载路由
+
+写、改或审查前，从实际实现和受影响的技术行为匹配下表所有适用行，只读取命中的参考文件。任务标题、关键词和首个命中项不能替代这一步。例如可取消的异步查询 ViewModel 同时涉及 MVVM 与框架级异步规则。任务范围扩展、转入实现或验证等新阶段时，重新判断命中项。无法确认仍掌握适用规则时重读对应内容。路径相对于本文件。
 
 | 场景 | 读取 |
 |------|------|
-| 核心原则、SOLID、抽象/继承、模式取舍、开发顺序、审查标准 | `references/design-principles.md` |
-| **跨对象协作的具体取舍**（编排该不该抽、行为该归对象还是服务、入口该留什么、§「面向对象设计」/§「跨对象的协作编排」） → 与上方「归谁」配套 **命中即读** | `references/design-principles.md` |
-| DI 生命周期、Options、用户设置载体、`ILogger<T>`、`IHttpClientFactory`、异常、async、数据访问 | `references/framework-practices.md` |
-| **对象映射**：实体 ↔ DTO / API 契约、写回实体、`ProjectToType` 投影、需要自定义规则时才写配置 → **命中即读** | `references/object-mapping.md` |
-| WPF / WinForms / Avalonia / 控制台 / Worker 的 Composition Root、组装与项目结构 | `references/app-composition.md` |
-| **MVVM（任何 UI 框架）**：写 / 改任一视图（XAML/AXAML/code-behind）、ViewModel、数据绑定、`ICommand` 或输入校验 → **命中即读，先读本行**（不等“按需”） | `references/mvvm-communitytoolkit.md` |
+| 抽象、继承、SOLID、模式取舍、依赖边界或业务编排 | `references/design-principles.md` |
+| DI 生命周期、资源与订阅、任务停止、异步与并发、持续数据、数据访问与一致性、文件持久化、外部输入与安全边界、Options、日志、HTTP、异常 | `references/framework-practices.md` |
+| 实体与 DTO / API 契约转换、写回、`ProjectToType` 投影 | `references/object-mapping.md` |
+| 宿主启动与退出、Composition Root、窗口 / 文档作用域、Web / 桌面 / 控制台 / Worker 组装 | `references/app-composition.md` |
+| MVVM 视图（XAML / AXAML / code-behind）、ViewModel、绑定、`ICommand`、校验、消息 | `references/mvvm-communitytoolkit.md` |
 
-> **MVVM 只有一个权威出口：`references/mvvm-communitytoolkit.md`。** `app-composition.md` 里的「MVVM 要点」只是**摘录速查**，覆盖不了全部特性（缺 `[NotifyPropertyChangedFor]`、`CanExecute` 刷新细节、Messenger 用法等）；**读过它不算读过 MVVM 规范**，不得据此跳过引用文件。
-
-## CommunityToolkit.Mvvm 特性速查（写 VM 前扫一眼，禁止手写样板）
-
-| 需求 | 用特性 |
-|------|--------|
-| 可通知属性 | `[ObservableProperty]` + `public partial T X { get; set; }`（禁旧字段式） |
-| 属性变更副作用（**同对象内**用它，别订阅自己的 `PropertyChanged`） | 生成器分部钩子 `partial void OnXxxChanged(T value)` / `OnXxxChanging(T oldValue, T newValue)` |
-| 命令 | `[RelayCommand]`（异步方法带 `CancellationToken`） |
-| 属性变 → 通知依赖属性 | `[NotifyPropertyChangedFor(nameof(Other))]` |
-| 属性变 → 刷新命令可用性 | `[NotifyCanExecuteChangedFor(nameof(SaveCommand))]` |
-| 输入校验 | 继承 `ObservableValidator` + `[NotifyDataErrorInfo]` + DataAnnotations |
-| 属性变 → 广播消息 | `[NotifyPropertyChangedRecipients]`（配 `ObservableRecipient`） |
-| 跨 VM 通信 | 注入 `IMessenger`（`WeakReferenceMessenger.Default`，DI 注册一次） |
-
-> 本表只做索引，防止“不知道该用哪个特性”这类漏读；签名、参数、约束与版本要求一律以 `references/mvvm-communitytoolkit.md` 为准。
-
-## 其余反模式（命中即改，不要自我辩解）
-
-> 红区 4 条见文首「🛑 开发红区」，此处**不重复**。本表收录的是**不会静默致命**的耦合与过度设计问题。
+## 反模式与修正
 
 | 反模式 | 为什么错 | 改法 |
 |--------|----------|------|
-| 类内 `new` 业务依赖（仓储、邮件、HttpClient…） | 把代码焊死在某个实现上，无法替换/测试 | 构造函数注入抽象；基础设施在 Composition Root 组装 |
+| 类内构建并隐藏外部业务依赖（仓储、邮件、HttpClient…） | 使用方无法决定实现或生命周期 | 在组装点注册，通过构造函数注入；工作单元内需新建资源时由明确的所有者或专用工厂创建 |
 | Service Locator（`IServiceProvider.GetService`、`Ioc.Default`、静态容器） | 依赖被隐藏，错误从编译期推迟到运行期 | 构造函数注入；确需运行期选择时用抽象工厂/策略 |
 | 引入第三方 / 自研 DI 容器 | 与官方生态脱节、多套生命周期语义 | 统一 `Microsoft.Extensions.DependencyInjection`（Generic Host / `ServiceCollection`） |
-| MVVM 手写 `INotifyPropertyChanged` 样板；`[ObservableProperty]` 用旧字段写法 `private string? _name;` | 字段式生成的属性对**同编译内其它源生成器不可见**（如 STJ 源生成），序列化会**静默丢字段**（写出 `{}`） | CommunityToolkit.Mvvm，用 `[ObservableProperty] public partial string? Name { get; set; }`；**VM 之外的配置/序列化类型同样适用** |
-| 视图（XAML/AXAML/code-behind）承载业务或状态逻辑：事件处理器里改模型、在 code-behind 手动 `IsEnabled`/可见性联动、`Click=` 里做业务、直接 `new` 服务 | UI 与业务耦合、无法单测、状态通知易漏 | code-behind 只做 `InitializeComponent`、设 `DataContext`、纯视图初始化（焦点/动画/窗口行为）；交互走 `[RelayCommand]` + 绑定，联动走生成钩子 / 通知特性 |
-| 手写 `ICommand` / 自造命令；**同对象内**联动用手写 `PropertyChanged` 订阅或手动刷新 `CanExecute`；输入无校验、或校验不门禁命令 | 样板易漏通知、命令可用性不刷新、按钮重复点击、非法输入仍可提交；且绕过源生成器 | `[RelayCommand]`（异步带 `CancellationToken`，默认执行期禁用防重复点击）；联动优先 `OnXxxChanged` 钩子 + `[NotifyPropertyChangedFor]` / `[NotifyCanExecuteChangedFor]`（**仅跨对象**才订阅）；校验 `ObservableValidator` + `[NotifyDataErrorInfo]`，命令用 `HasErrors` 门禁 |
-| VM / 视图直接调用 `TopLevel`、`StorageProvider`、`Application.Current`、`File.*`、`MessageBox` 等平台/宿主 API | 无法单测、耦合宿主、跨平台迁移受阻 | 抽 `IFilePicker` / `IDialogService` / `IClipboard` 之类接口，在组装点绑定实现、构造注入 |
-| 静态可变状态 / 全局上下文 / 静态工具类承载业务 | 隐式全局状态，并发与测试噩梦 | 无状态服务 + DI；纯函数工具才可静态 |
-| 手写实体 ↔ DTO 转换：逐属性 `new Dto { X = e.X }`、查询里逐字段 `Select` 拷贝、每对类型一个 `ToDto()`/`XxxMapper` | 属性改名不报错、新增字段静默漏、重复代码逐处漂移；漏字段要到线上才发现 | **Mapster**：默认**零配置**直接 `mapper.Map<T>()`（同名成员自动对齐，含嵌套/集合）；只有派生字段、改名、忽略、写回等自定义规则才加一条 `NewConfig`。见 `references/object-mapping.md` |
-| 应用/业务层直接依赖 `DbContext`、`SqlConnection`、`HttpClient`、`DateTime.Now`、文件系统 | 高层耦合具体基础设施 | 通过接口/边界接入；时间用 `TimeProvider`，HTTP 用 `IHttpClientFactory` |
+| 使用静态可变状态或全局上下文隐藏依赖 | 所有权与并发访问路径难以追踪 | 将依赖显式传入，把需要共享的状态交给明确的所有者。无隐藏依赖且无需实例状态的计算可使用静态方法 |
+| 领域对象直接访问 ORM、网络或文件系统，或将持久化查询泄露到视图／协议边界 | 不变量受外部 I/O 牵制，查询、事务与释放边界走样 | 按 `references/design-principles.md` 的数据访问决策划定边界，再用对应 ORM / HTTP 规范实现 |
 | 万能类：`XxxManager` / `XxxHelper` / `XxxUtil` / 超长 `Service` | 职责发散，一个类多个变化原因 | 按职责拆分，让行为回到所属对象 |
-| **贫血模型 + 外部过程代码**：实体只有 get/set，业务规则全在 `XxxService` 里对实体读写（`orderService.Cancel(order)`），或每个实体各配一个 `XxxService` 只做转发 | 对象退化成数据袋，规则脱离它约束的状态、可被任意入口绕过；实例级不变量无处安放，只能靠调用方自觉 | **只认自身状态的行为放回对象**（`order.Cancel()`）；服务只做它不认识业务状态的那件事。判据见上方「归谁」 |
-| **入口自行编排业务流程**：ViewModel / 命令 / 事件处理器 / Controller 里按顺序 `await` 多个服务（读文件 → 校验 → 存库 → 重建索引），自己写跨服务的条件分支与失败回滚 | 流程被复制进每个入口、入口随用例膨胀，改一步要改 N 处；入口同时为「界面」和「流程」两个原因变化；无法单独测试或复用这条用例 | 抽应用层**具名对象**（`ImportOrdersService`），入口只调它一次、按结果更新自身状态。判据见上方「归谁」 |
-| **把「建了一个类」当成封装完成**：`ProjectManager` 里 Create / Save / Export / Import / Sync 并列，一个类同时是业务服务和编排 | 过程式代码只是从入口搬进了另一个类，职责仍混在一起；改某一用例要动这个公共类，牵连无关功能 | 按业务能力拆成各自的服务；**要串多个能力的用例**再单独给一个编排对象（编排不寄生在能力服务里） |
-| 每个类都造 `IXxx` + `Xxx` | 只为“像 DI”而加文件，无替换价值 | 只在真实边界/可替换/可测试处抽接口 |
-| 为架构而架构：无实际用途的 `Factory`/`Handler`/`Wrapper`/`BaseService`/`Repository` 层 | 增加跳转层级与维护成本，收益为零 | 简单实现能解决就不加中间层；出现第二实现/变化点再加 |
-| `Singleton` 捕获 `Scoped`/`Transient` 依赖（captive dependency） | 短生命周期被提升为单例，串请求状态 | 按实际生命周期注册，长生命周期服务不得捕获更短的依赖；若被捕获的是可释放 `Transient`，属红区 1 |
+| **贫血模型 + 外部过程代码**：实体拥有业务不变量，实体状态却可随意赋值，所有规则依赖外部服务执行 | 调用方能绕开状态规则，不同入口的行为可能漂移 | 把约束自身状态的行为交还对象，例如 `order.Cancel()`。读模型和 DTO 可保持数据形状 |
+| **入口自行编排业务流程**：ViewModel、事件处理器或 Controller 顺序执行导入、持久化与重建索引，兼管业务判断和回滚 | 入口同时承担协议与业务流程，难以独立测试，也容易在多个入口复制 | 把业务流程交给具名用例，入口发起用例并处理结果。判据见上方「归谁」 |
+| 为每个类造同形接口，或包装现有能力却没有新增职责或契约 | 增加维护成本，依赖方向与业务边界仍不明确 | 说明新增层具体隔离什么、保护什么或替换什么；用现有实现直接满足的职责不添加中间层 |
 | `Console.WriteLine` / 直接依赖具体日志实现 | 无结构、无法分级过滤、业务耦合基础设施 | 注入 `ILogger<T>`，结构化日志 |
 | `Environment.GetEnvironmentVariable` 散读配置 | 魔法字符串、无校验、无法热更新 | 走项目既有的配置封装（桌面端装 `Common` 必须用 `ConfigBase<T>`，否则应用级配置用 Options 强类型绑定 + 校验）；判据见 `references/framework-practices.md` 第 2 节 |
-| 用户可编辑设置做成 `IOptions<T>` / 绑在启动期配置上 | 启动即冻结，改完不生效；没有暂存/取消语义，界面也绑不了 | 可通知配置模型 + 配置文件封装（桌面端装 `Common` 用 `ConfigBase<T>`）；Options 只用于应用级装配配置 |
 | 凭印象调用项目既有库的 API（配置封装、基础设施库） | 成员名/构造方式猜错，编译不过或语义用反（如把暂存副本当生效值） | 先读该库源码与该类型 XML 注释/README，再写调用 |
 
-> **Service Locator 的例外**：组合根 / 框架适配层（无法构造函数注入，如应用基类按运行时类型解析主窗口、导航按类型解析页面）可持有 `IServiceProvider`，但**必须在 XML 注释写明理由**；业务代码仍一律禁止（构造函数注入 / 抽象工厂 / 策略）。
+> **运行时解析边界**：业务代码和生产 ViewModel 禁用 Service Locator。容器解析集中在组装点、显式 Scope 入口和专用工厂，限于各自负责组装的对象。框架适配器无法构造注入时也可在适配边界解析，并用 XML 注释说明原因。调用方通过构造函数接收显式依赖或具名工厂。
 
 ## 开发顺序（正向配方）
 
@@ -158,31 +122,25 @@ description: Use for C#/.NET development tasks, including architecture, implemen
 - [ ] 有隐藏依赖：Service Locator、全局静态状态、静态可变字段？
 - [ ] 有职责过多的类 / 过大的接口 / 超长方法？
 - [ ] 有本该属于对象、却被塞进外部 Service 的业务逻辑？（只认对象自身状态的规则留在对象里，别做成贫血模型）
-- [ ] 有为了模式而模式的抽象层（无第二实现、无变化点）？
-- [ ] **本次实现的业务用例有没有具名的归属对象？**（涉及多个协作者、带顺序/条件/失败口径时必须有）
-- [ ] **入口（VM / 命令 / 事件处理器 / Controller）是在自己编排流程，还是只调一次用例？**
+- [ ] 新接口或中间层是否承担明确职责、依赖反转、切断实际边界或提供必要替换/测试接缝？
+- [ ] 用例级业务顺序、条件、事务与恢复策略是否有明确归属？入口是否只承担适配与用例调用？
 - [ ] 生命周期选择是否与依赖生命周期匹配？有无 captive dependency？
-- [ ] 循环 / `Timer` / 后台服务里，是否从根容器解析了实现 `IDisposable` 的瞬态对象？（会被强引用到进程退出；手动 `Dispose` 救不了）
-- [ ] 外部依赖（DB/HTTP/时间/文件）是否可替换、可单测？
-- [ ] 实体 ↔ DTO 转换是 `mapper.Map` / `ProjectToType`（纯同构不必写配置），还是散落的手写逐属性赋值？
-- [ ] 异常是否被真正处理或向上抛出，而非静默吞掉？
-- [ ] 配置是否走项目既有的配置封装（桌面端装 `Common` 必须用 `ConfigBase<T>` + `AllConfig`），而不是散读环境变量 / 自建存储 / `IOptions<T>`？
+- [ ] 相关任务、订阅和资源是否有明确所有者？停止入口、处理在途工作、观察异常和释放的先后顺序能否在失败及取消时成立？
+- [ ] 涉及并发或持续回调时，是否明确共享状态、原子修改、重入策略与过期结果处理？持续接收时是否验证积压和保留上限？
+- [ ] 实体与 DTO 转换是否使用 Mapster？写回是否限制字段、资源授权和业务不变量？
+- [ ] 涉及持久化修改时，是否按实际风险验证冲突、写入中断、重复请求、部分提交及外部副作用？
+- [ ] 涉及外部输入时，是否在边界验证并保护 SQL、路径、敏感信息、反序列化与传输设置？
+- [ ] 异常是否被处理或交给明确的异常边界？相关失败路径是否保留诊断并通过正常入口验证？
+- [ ] 配置是否按应用级配置与用户可编辑设置的语义选择项目载体？桌面端使用 `Common` 时，两类配置都应经 `ConfigBase<T>` + `AllConfig`。
 - [ ] 调用该库 API 前是否读过源码/README，而不是凭印象猜成员名？
 - [ ] 用户设置的绑定属性是按“立即生效 / 应用后生效”的语义选的，而不是随手默认一个？
 
 **涉及 UI / MVVM 时追加（视图、ViewModel、命令、绑定、校验有改动就跑一遍）：**
 
-- [ ] 视图（XAML/AXAML/code-behind）里有没有业务或状态逻辑？（code-behind 只允许 `InitializeComponent`、设 `DataContext`、纯视图初始化）
-- [ ] 属性联动是用生成钩子（`OnXxxChanged`）与通知特性，还是手写 `PropertyChanged` 订阅？（只有**跨对象**联动才订阅）
-- [ ] 每个交互都是带 `CanExecute` 的 `[RelayCommand]` 吗？状态变化有 `[NotifyCanExecuteChangedFor]` 失效吗？
-- [ ] 用户输入经过 `ObservableValidator` 校验、且命令用 `HasErrors` 门禁了吗？
-- [ ] `TopLevel`/`StorageProvider`/`Application.Current`/文件与对话框等平台 API，是否经接口注入而非在视图/VM 直接调用？
+- [ ] 视图里的操作是否归于纯视图行为或宿主适配？业务状态、规则及跨业务协作者的流程是否留在相应层？
+- [ ] 同对象属性联动是否使用生成钩子和通知特性？错误状态等框架事件是否在专用事件上刷新？
+- [ ] 交互命令是否使用 `[RelayCommand]`？需要可用性条件时，是否正确配置 `CanExecute` 及其失效通知？
+- [ ] 需校验的输入是否覆盖未编辑字段和错误状态变化，且提交时能拦截无效输入？
+- [ ] 平台控件与宿主操作是否由 UI 适配层负责？业务或 ViewModel 需要平台能力时是否通过合适的边界调用？
 
-## Common Mistakes
-
-- **把“企业级”当目标**：上来就分层 + 工厂 + 管理器 + 仓储接口。先问“变化点在哪、谁需要这个抽象”，没有答案就别加。
-- **把 OOP 理解成“到处建对象”**：为了面向对象硬造复杂领域模型，同样有害；对象职责应来自真实业务。
-- **DI = 万物接口化**：接口只表达真实抽象与边界，不是文件数量竞赛。
-- **桌面/控制台项目没有 Composition Root**：WPF/Avalonia/WinForms/控制台同样应有一个组装点（Generic Host 或 `ServiceCollection`），详见 `references/app-composition.md`。
-- **只关注“能跑”**：设计时就考虑依赖可替换、时间可控制、IO 可隔离、规则可独立测试。
-- **“建了个类”就算封装完了**（最高频的退化）：把一串 `await` 塞进 `XxxManager`，既没有单一业务能力、也没有用例归属，只是把过程式代码从入口搬到了另一个类。检查方式：这个类里有几个**互不相关**的业务意图？多于一个就不是能力服务。反过来，实体只剩 get/set、规则全在服务里对实体读写，是同一个病的另一面（贫血模型）——两块都要看。
+按正常入口验证本次改动。涉及 DI 时构建并解析入口，涉及任务或资源时验证停止和释放，涉及生成器时编译实际消费者，涉及持久化时用目标提供程序验证受影响的契约。

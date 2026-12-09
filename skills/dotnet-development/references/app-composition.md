@@ -1,24 +1,18 @@
 # 应用组装与项目结构（app-composition）
 
-> 适用于 WPF / WinForms / Avalonia / MAUI / 控制台 / Worker / 类库等**非 Web 或非默认带 DI 的**项目。
+<!-- 职责：宿主与窗口组装和退出挂点；不写：通用并发与订阅语义或 MVVM 特性用法。 -->
+
+> 适用于应用与宿主的组装。类库可提供注册扩展，由宿主拥有最终容器。
 > 原则见 `design-principles.md`，框架实践见 `framework-practices.md`。
 
 ## 核心：Composition Root
 
-任何 .NET 应用都应有**一个组装点（Composition Root）**：在启动处注册服务、构建容器、解析入口对象。业务代码只依赖抽象，不认识容器。
+应用使用 DI 时，在一个**组装点（Composition Root）**注册服务、构建容器并解析根对象。使用项目已有宿主或 `ServiceCollection`，由拥有该容器的入口负责释放。
 
-- Web（ASP.NET Core）天然有 `Program.cs`。
-- **桌面与控制台默认没有**——必须主动引入 `Microsoft.Extensions.Hosting`（或至少 `Microsoft.Extensions.DependencyInjection`）。
-- 组装点**只**在启动/退出时碰容器；业务代码里出现 `GetService` / `Ioc.Default` 即 Service Locator 反模式。
-- **例外**：组合根 / 框架适配层（无法构造函数注入，如应用基类按运行时类型解析主窗口、导航按类型解析页面）可持有 `IServiceProvider` 并按类型解析，须在 XML 注释写明理由。
+- ASP.NET Core 通常用 `Program.cs` 中的 `WebApplicationBuilder.Services`。桌面与控制台可以引入 Generic Host，或只用 `Microsoft.Extensions.DependencyInjection`。
+- 按 `SKILL.md` 的运行时解析边界组装。组装点解析根对象，作用域入口和专用工厂解析所拥有的入口对象。框架适配器确需按运行时类型解析时（例如导航页面），在 XML 注释写明为何无法构造注入。由适配器把组装结果交给使用方。
 
-最小依赖：
-
-```
-Microsoft.Extensions.Hosting   # Generic Host：DI + 配置 + 日志 + 生命周期
-```
-
-桌面 UI 通常再配 `CommunityToolkit.Mvvm`（MVVM 源生成器）与 `Microsoft.Extensions.Http`（`IHttpClientFactory`）。
+需要统一启动和停止托管服务、配置与日志时选用 `Microsoft.Extensions.Hosting`。只需容器时选用 `ServiceCollection`。桌面 UI 的 MVVM 与 HTTP 依赖按实际功能引入。
 
 ## WPF
 
@@ -34,49 +28,30 @@ Microsoft.Extensions.Hosting   # Generic Host：DI + 配置 + 日志 + 生命周
 
 主窗口由容器解析后手动 `Show()`，因此不要设置 `StartupUri`。
 
-### App.xaml.cs：Generic Host 装配
+### Generic Host 装配与退出
 
-```csharp
-public partial class App : Application
-{
-    private readonly IHost _host;
+在 `App` 或显式启动入口注册服务并构建一次。在 `OnStartup` 调用 `base.OnStartup(e)`，在 UI 线程解析并显示主窗口；使用 Host 时先等待 `StartAsync`，启动失败由同一个入口报告并清理。若在 `void` 回调中发起异步初始化，由该回调观察异常，并明确初始化完成后的窗口状态。
 
-    public App()
-    {
-        _host = Host.CreateApplicationBuilder()   // 自动加载 appsettings.json + 日志 + 配置
-            .Build();
-    }
+`OnExit` 和 `Exit` 是同步通知。需要等待 `StopAsync`、窗口资源释放或保存时，在 Dispatcher 仍运行时开始退出：用 `ShutdownMode.OnExplicitShutdown`，在可取消的 `Closing` 或应用退出命令进入同一条退出流程，拦截重复退出，等待取消在途工作、停止 Host 和释放后调用 `Application.Shutdown()`。关闭回调的同步部分需先设置取消标志。Host 发起停止时也由 UI Dispatcher 发起同一流程。关闭失败按应用的退出策略报告或恢复，避免让用户无法再次退出。启动与退出路径的异步所有权与并发规则见 `framework-practices.md` 第 6 节。
 
-    protected override async void OnStartup(StartupEventArgs e)
-    {
-        await _host.StartAsync();
+`StopAsync` 受宿主关闭超时约束。调用返回时，未响应取消的后台工作可能仍在执行。退出流程先完成自己拥有的在途工作，并确认托管服务中仍使用容器的工作已停止，再释放 Host。Host 实现 `IAsyncDisposable` 时等待 `DisposeAsync()`，否则调用 `Dispose()`。有未停止的工作时沿用通用的关闭失败和资源所有权规则。
 
-        var mainWindow = _host.Services.GetRequiredService<MainWindow>();
-        mainWindow.Show();
-
-        base.OnStartup(e);
-    }
-
-    protected override async void OnExit(ExitEventArgs e)
-    {
-        await _host.StopAsync(TimeSpan.FromSeconds(3));
-        _host.Dispose();
-        base.OnExit(e);
-    }
-}
-```
-
-注册服务（可在 `App` 构造函数里配置 `builder.Services`）：
+组装示例（类型按项目定义）：
 
 ```csharp
 var builder = Host.CreateApplicationBuilder();
+builder.ConfigureContainer(new DefaultServiceProviderFactory(new ServiceProviderOptions
+{
+    ValidateScopes = true,
+    ValidateOnBuild = true,
+}));
 builder.Services.AddOptions<ApiOptions>()
     .Bind(builder.Configuration.GetSection("Api"))
     .ValidateDataAnnotations()
     .ValidateOnStart();
 builder.Services.AddHttpClient<IApiClient, ApiClient>((sp, http) => { /* BaseAddress/Timeout */ });
-builder.Services.AddSingleton<IMessenger>(WeakReferenceMessenger.Default); // 跨 VM 通信
-builder.Services.AddSingleton<MainViewModel>();   // 主 VM 单例（须满足下方「单例 VM 成立的前提」）
+builder.Services.AddSingleton<IMessenger, WeakReferenceMessenger>(); // 跨 VM 通信
+builder.Services.AddSingleton<MainViewModel>();   // 对应下方全应用共享的 Shell
 builder.Services.AddTransient<DetailViewModel>(); // 每次打开新实例
 builder.Services.AddSingleton<MainWindow>();
 _host = builder.Build();
@@ -84,7 +59,7 @@ _host = builder.Build();
 
 > 桌面客户端装了 `Common` 的项目：**配置一律走 `ConfigBase<T>` + `AllConfig`**（用户设置与连接串/端点这类基础配置都一样），注册成 `Singleton` 由 VM 构造注入；上面 `AddOptions` 那段只留给**没有** `Common` 又需要应用级装配配置的项目。判据与封装要求见 `framework-practices.md` 第 2 节「用户设置的载体」。
 
-> 两者默认行为**等价**；新项目推荐 `Host.CreateApplicationBuilder`（`CreateDefaultBuilder` 是传统回调式，用于兼容旧代码）。
+使用 Messenger 时，发送方和接收方均使用注入的实例。与框架默认实例的互通条件见 `mvvm-communitytoolkit.md` 第 5 节。
 
 ### 注入窗口与 ViewModel
 
@@ -94,53 +69,68 @@ public partial class MainWindow : Window
     public MainWindow(MainViewModel viewModel)
     {
         InitializeComponent();
-        DataContext = viewModel;   // 有参构造 → 需在隐藏代码里设 DataContext
+        DataContext = viewModel;
     }
 }
 ```
 
-> 官方示例用 XAML 的 `Startup="Application_Startup"` / `Exit="Application_Exit"` 事件挂接，与本文件 `override OnStartup/OnExit` 的做法等价（前者 XAML 挂事件、后者覆写方法，官方 how-to 用前者，两者都被官方文档使用）。
-
 ### 生命周期选择（桌面易错点）
 
-判据是**需求**（见 `framework-practices.md`「怎么选」），不是偏好。桌面**没有「框架自动开 scope」的时机**——但 `IServiceScopeFactory` 和 scope 机制与 Web **完全一样**（`IServiceScopeFactory` 始终是 Singleton，任何 DI 应用都能注入）。差别只在：Web 由框架**每请求自动开**，桌面要**你在边界上显式 `CreateScope()`**。
+桌面窗口与文档的 Scope 由应用在相应边界建立。DI 的所有权、释放、捕获与订阅清理规则见 `framework-practices.md` 第 1 节。
 
 | 对象 | 建议 | 说明 |
 |------|------|------|
-| 主窗口 / Shell VM | `Singleton` | 全应用一个 |
-| 次级窗口 / 每文档 VM | `Transient` | **因为会同时存在多份**（不是「偏好瞬态」）；用 Singleton → 关闭后再打开报“无法设置可见性/Show”、多窗口共用一份状态（输入串味） |
-| 每窗口一份、且关闭即释放 | `Scoped` + **每窗口 `CreateScope()`** | 桌面的 scoped 边界 = 窗口 / 对话框生命周期；手工开 scope 并随窗口关闭而释放 |
-| 数据服务、设置、HTTP 客户端封装 | `Singleton` | 全局共享的服务（官方准则：**不要无理由地给无状态服务用 `Singleton`**；但「全局共享」正是单例的正当理由） |
-| `AddHttpClient<T>` 注册的 typed client | 工厂管理（Transient） | **不要被 Singleton 捕获**（见下） |
+| 主窗口 / Shell VM | 确实全应用一个时用 `Singleton` | 需要关闭重建的窗口按单次打开分配实例 |
+| 次级窗口 / 每文档 VM | `Transient` 或每窗口 `Scoped` | 每次解析独立实例用 Transient；每窗口共享依赖并统一释放用 Scoped |
+| 每窗口一份、且关闭即释放 | `Scoped` + 每窗口 Scope | 同一窗口内共享，窗口结束时释放 |
+| 数据服务、设置、HTTP 网关 | 按共享、状态、并发与依赖选择 | 数据工作单元和 HTTP 客户端策略见 `framework-practices.md` |
 
-**单例 VM 成立的前提**（不满足就改 `Transient`/`Scoped`）：① 没有「每实例该重置」的状态；② 若持有 `IDisposable` 依赖，接受它活到进程退出；③ 订阅的外部事件/消息能解绑。
+单例 VM 适用于确实共享的长期状态，并且其依赖、并发访问与订阅清理均符合应用生命周期。把 VM 改成 Transient 之后如果仍由单例窗口持有，其实际存活期仍是窗口生命周期。
 
-**typed client 不要注入 Singleton**：`AddHttpClient<T>` 注册的是 Transient，被 Singleton VM 捕获会阻止 handler 轮换/DNS 更新。需要时改为在 Singleton 中注入 `IHttpClientFactory` 并按需 `CreateClient()`，或把 VM 改为 Transient。
+**多实例 VM 不得共享同一个 Singleton 实例**。每次解析独立实例用 Transient；每窗口、文档或编辑会话共享实例且统一释放用 Scoped。可释放 VM 必须有明确的释放边界。
 
-**多实例 VM 一律用 `Transient`**（多数容器把 `Transient` 作为默认生命周期）：会同时存在多份的 VM（多文档 / 多编辑器 / 每个日志控件各自的 VM）必须是 `Transient`；状态无法共享正是「各持独立一份」的判据。**注册成 `Singleton` 是错误**，不是「不推荐」。
-
-**瞬态 VM 的两个陷阱**：① 订阅了单例/静态事件，或注册到 `StrongReferenceMessenger` 未 `Unregister` → 名义瞬态、实际被发布者长期引用（改 `WeakReferenceMessenger`，或在停用时注销）；② VM 自身实现 `IDisposable` 却从长命处解析 → 落进红区 1（改 `Scoped` + 每窗口 scope，或工厂自管释放）。
+窗口工厂应拥有 Scope：创建、解析失败与展示失败时也释放；模态窗口覆盖完整的对话框调用，非模态窗口保持到确实关闭。关闭时先使 VM 停用、解除事件订阅并结束使用该 Scope 的工作，再释放 Scope。使用 `CreateAsyncScope()` 时安排可等待的释放路径，应用最终退出也须等它完成。
 
 ## WinForms
 
-同样用 Generic Host：`Program.Main` 里 `[STAThread]` + `ApplicationConfiguration.Initialize()` 前构建 host，`host.Services.GetRequiredService<MainForm>()` 后 `Application.Run(form)`。`Form` 通过构造函数注入依赖，业务逻辑放 Presenter/Service 而非 Form 事件里。
+`Program.Main` 使用 `[STAThread]`，调用 `ApplicationConfiguration.Initialize()` 后在该 UI 线程解析主 `Form` 并调用 `Application.Run(form)`。Host 的启动和停止边界都要落实；需要异步关闭时，在消息循环仍可处理 continuation 时完成。`Form` 构造注入依赖，业务由 Presenter 或具名用例处理。
 
 ## Avalonia / MAUI / Uno
 
-同一套：`App` 里建 `IServiceProvider`（Generic Host 或 `ServiceCollection`），在 `OnFrameworkInitializationCompleted` / `MauiProgram.CreateMauiApp` 中注册并解析根 VM/View。禁止用 `Ioc.Default` 作为常规依赖获取方式（仅设计时数据等逃生场景）。
+**Avalonia** 在 `OnFrameworkInitializationCompleted()` 按实际 lifetime 组装 UI。`IClassicDesktopStyleApplicationLifetime` 可设置 `MainWindow`，`ISingleViewApplicationLifetime` 则设置 `MainView`。设计器或单视图入口不能假定存在桌面 lifetime。桌面要异步清理时，在可取消的窗口关闭、`ShutdownRequested` 或显式退出命令中进入统一流程，等待清理再调用最终 `Shutdown`。在可取消通知返回前设置取消标志，最终关闭时放行。`Exit` 是同步通知。窗口创建与 UI 状态更新在 UI Dispatcher 执行。清理流程的异步所有权与并发规则见 `framework-practices.md` 第 6 节。
+
+**MAUI** 在 `MauiProgram.CreateMauiApp()` 向 `MauiAppBuilder.Services` 注册，由 `builder.Build()` 和框架提供的 `MauiApp.Services` 负责解析，不额外构建容器。**Uno** 根据项目实际启动模板使用已有宿主和 UI 生命周期。
 
 ## 控制台
+
+以下批处理由入口直接等待，示例没有额外的托管后台服务：
 
 ```csharp
 var builder = Host.CreateApplicationBuilder(args);
 builder.Services.AddOptions<BatchOptions>().Bind(builder.Configuration.GetSection("Batch"));
 builder.Services.AddSingleton<IBatchRunner, BatchRunner>();
-using var host = builder.Build();
-
-await host.StartAsync();
-var runner = host.Services.GetRequiredService<IBatchRunner>();
-await runner.RunAsync(host.Services.GetRequiredService<IHostApplicationLifetime>().ApplicationStopping);
-await host.StopAsync();
+var host = builder.Build();
+try
+{
+    await host.StartAsync();
+    var runner = host.Services.GetRequiredService<IBatchRunner>();
+    var lifetime = host.Services.GetRequiredService<IHostApplicationLifetime>();
+    await runner.RunAsync(lifetime.ApplicationStopping);
+}
+finally
+{
+    try
+    {
+        await host.StopAsync();
+    }
+    finally
+    {
+        if (host is IAsyncDisposable asyncHost)
+            await asyncHost.DisposeAsync();
+        else
+            host.Dispose();
+    }
+}
 ```
 
 简单场景可只用 `ServiceCollection`：
@@ -148,24 +138,28 @@ await host.StopAsync();
 ```csharp
 var services = new ServiceCollection();
 services.AddSingleton<IThing, Thing>();
-using var provider = services.BuildServiceProvider();
+await using var provider = services.BuildServiceProvider(new ServiceProviderOptions
+{
+    ValidateScopes = true,
+    ValidateOnBuild = true,
+});
 ```
 
 ## Worker / 后台服务
 
-`BackgroundService` 是 Singleton，**不能**构造注入 Scoped 依赖（如 `DbContext`）。用 `IServiceScopeFactory` 建 scope：
+`AddHostedService<T>()` 注册 Singleton，不能构造注入 Scoped。用 `IServiceScopeFactory` 为每批工作建立 Scope：
 
 ```csharp
-public sealed class SyncWorker(IServiceScopeFactory scopes, ILogger<SyncWorker> logger) : BackgroundService
+public sealed class SyncWorker(IServiceScopeFactory scopes) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            using (var scope = scopes.CreateScope())
+            await using (var scope = scopes.CreateAsyncScope())
             {
-                var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-                // ... 处理
+                var batch = scope.ServiceProvider.GetRequiredService<SyncBatch>();
+                await batch.ExecuteAsync(stoppingToken);
             }
             await Task.Delay(TimeSpan.FromSeconds(10), stoppingToken);
         }
@@ -173,41 +167,20 @@ public sealed class SyncWorker(IServiceScopeFactory scopes, ILogger<SyncWorker> 
 }
 ```
 
-注册：`builder.Services.AddHostedService<SyncWorker>();`。长期运行的外部调用（HTTP）失败要记录并重试，不能拖垮主流程。
+注册 `builder.Services.AddHostedService<SyncWorker>()` 和 `builder.Services.AddScoped<SyncBatch>()`。按业务选择可恢复的错误和有界重试策略，停止时遵守取消。不可恢复的异常交由 Host 的故障策略处理。从 .NET 10 起，`ExecuteAsync` 整体在后台运行；必须在 Host 启动阶段完成的工作放在可等待的启动阶段，例如 `StartAsync`。
 
-> ⚠️ 上面的 `using (var scope = ...)` 必须**在循环体内**。若循环里直接 `GetRequiredService` 拿到实现 `IDisposable` 的瞬态对象，实例会被容器强引用到进程退出（**内存只增不减**）——详见 `framework-practices.md`「🔴 可释放瞬态被容器强引用」。
-
-## MVVM 要点（强制）
-
-> ⚠️ **本节只是摘录速查，不完整。** 任何 ViewModel / 数据绑定 / `ICommand` 改动都必须读 `mvvm-communitytoolkit.md`（全部特性与参数）——本节覆盖不到 `[NotifyPropertyChangedFor]`、`CanExecute` 刷新细节、Messenger 用法等，**读过本节不等于读过 MVVM 规范**。
-
-- ViewModel 通过**构造函数**接收服务、子 VM 与 `IMessenger`；不要 `new` 服务，不要用 `Ioc.Default.GetService` 隐藏依赖。
-- 属性一律用 `[ObservableProperty]` 的 **partial property 新写法**；禁止手写 `INotifyPropertyChanged`，禁止旧字段写法：
-
-  ```csharp
-  public sealed partial class MainViewModel : ObservableObject
-  {
-      [ObservableProperty]
-      [NotifyPropertyChangedFor(nameof(Summary))]
-      [NotifyCanExecuteChangedFor(nameof(RefreshCommand))]
-      public partial bool IsBusy { get; set; }
-
-      public string Summary => IsBusy ? "加载中…" : "就绪";
-  }
-  ```
-
-- 命令用 `[RelayCommand]`（异步方法可带 `CancellationToken`；默认 `AllowConcurrentExecutions = false`，执行期间自动禁用按钮防重复点击），避免 `async void`。
-- 需要输入校验的 VM 继承 `ObservableValidator`，用 `[NotifyDataErrorInfo]` + DataAnnotations（`[Required]`/`[EmailAddress]`/`[Range]`…），保存前 `ValidateAllProperties()` 并检查 `HasErrors`。
-- 跨 VM/模块通信用注入的 `IMessenger`（默认 `WeakReferenceMessenger.Default`），在 DI 中注册一次。
-- 设计时数据用 `d:DataContext="{d:DesignInstance Type=vm:MainViewModel, IsDesignTimeCreatable=True}"`；必要时给无参构造仅供设计器。
-- 错误处理分层：服务层记日志并抛；VM 捕获后转成用户可见提示，不让 UI 崩溃。
-- 完整用法（属性、命令、验证、Messenger、DI 集成）见 `mvvm-communitytoolkit.md`。
+改动视图或 ViewModel 时读取 `mvvm-communitytoolkit.md`。
 
 ## 常见错误
 
-1. **“不是 Web 就不用 DI”**：直接在 code-behind 里 `new HttpClient()` / `new SqlRepository()`，静态 helper 满天飞。→ 引入 Generic Host。
-2. **把容器当 Service Locator**：`App.Services.GetRequiredService<X>()` 散落在业务代码。→ 只在 Composition Root 用，其余构造注入。
-3. **所有东西 Singleton**：每文档 VM 用 Singleton → 关闭再打开报错、状态串味。→ 按生命周期选。
-4. **Singleton 捕获 typed client / `DbContext`**：captive dependency，静默把短命依赖变单例。→ 按实际生命周期注册，长命服务不得捕获更短依赖。
-5. **多个 `BuildServiceProvider()`**：每个都是独立容器，Singleton 不共享。→ 启动只建一次。
-6. **窗口/VM 构造函数只写无参、依赖靠属性赋值**：隐藏依赖、无法启动期校验。→ 构造注入。
+1. **桌面或控制台将外部依赖藏进界面或入口**：采用项目宿主或 `ServiceCollection` 在组装点注册，显式注入协作者。
+2. **把容器当 Service Locator**：业务代码和生产 VM 通过构造函数接收协作者，运行时解析遵循 `SKILL.md` 的组装边界。
+3. **每文档 VM 注册为 Singleton**：文档之间会共享编辑状态。按打开边界或会话分配实例。
+4. **重复构建根容器**：各容器会分别创建自身拥有的 Singleton。→ 在现有根容器下创建 Scope。
+5. **窗口/VM 构造函数只写无参、依赖靠属性赋值**：隐藏依赖。→ 构造注入。
+
+## 参考
+
+- Avalonia 应用生命周期 — https://docs.avaloniaui.net/docs/fundamentals/application-lifetimes
+- WPF Dispatcher 与线程 — https://learn.microsoft.com/dotnet/desktop/wpf/advanced/threading-model
+- .NET 10 Worker 启动行为 — https://learn.microsoft.com/dotnet/core/compatibility/extensions/10.0/backgroundservice-executeasync-task
