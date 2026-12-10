@@ -6,7 +6,7 @@
 
 ## 唯一数据源与产物边界
 
-- **技能 = `skills/**/SKILL.md`**：直接放 `skills/<name>/` 顶层（如 `bootstrapblazor`、`github-actions`）。不预套分组层；支持文件（`references/`、`scripts/`、`examples/`）放自己目录内，不散落仓库根。真需要隔离某批技能时再 `git mv` 成 `skills/<group>/<name>/`——安装侧整目录拷贝、技能 ID 取叶目录名，与目录层级无关，所以改层级对用户侧零影响。
+- **技能 = `skills/**/SKILL.md`**：直接放 `skills/<name>/` 顶层（如 `github-actions`、`dotnet-development`）。不预套分组层；支持文件（`references/`、`scripts/`、`examples/`）放自己目录内，不散落仓库根。真需要隔离某批技能时再 `git mv` 成 `skills/<group>/<name>/`——安装侧整目录拷贝、技能 ID 取叶目录名，与目录层级无关，所以改层级对用户侧零影响。
 - **`README.md` 是自动生成的产物**：技能表格由 `scripts/update-readme.ps1` 从各技能 frontmatter 生成（AUTO-GENERATED 注释块包裹），**不要手改表格**；块外的安装/卸载文案是手写区，可正常编辑。
 - **安装/卸载脚本**：`scripts/install-skills.sh` / `scripts/uninstall-skills.sh`，对外命令见 README 顶部。整目录原子替换到全局 `skills/just-silver-skills/`（Windows 即 `%USERPROFILE%\.config\opencode\skills\just-silver-skills\`），安装/卸载只动这一个目录，不碰同级他人技能。
 
@@ -26,7 +26,6 @@
 - **`description` 是唯一触发入口，必须写硬触发词**（"before writing implementation code"、"when a build fails" 这类可判定场景）；"风险高时""值得的时候""任何多文件改动"这类软判断在 catalog 竞争里打不过硬触发技能，等于没装——本仓库 2026-09-30 因此整体删除了 sdlc 技能组
 - **`description` 写一句话即可，别堆关键词清单**：堆长词表买到的是"用户措辞碰巧和词表重合才触发"，触发与否取决于运气而非任务性质。2026-11-03 实测（旧 830 字符版 vs 一句话版）：给子代理一个 `BackgroundService` 里从根容器解析可释放瞬态的编码任务——业务描述里没有 background/lifetime 这些字样，旧长版**没触发**，正文那 4 条红区一条没被读到；而措辞与词表字面重合的 MVVM 任务触发了。判据是任务本身是不是该技能的领域（"任意 C# / .NET 代码"就够），不要靠列举项目类型/反模式来"提高命中"
 - 行为规则写成"默认 + 例外"，避免把个人习惯写成无条件的绝对律令；触发靠 `description` + `When NOT to use` 让模型自行判断，不建硬路由矩阵
-- 示例：bootstrapblazor 禁止臆造组件 API，必须 `bb-llms --help` 验证可用性后用 `get/search/list` 查官方文档；bb-llms 未装时只提示用户手动安装，**不得自行 dotnet tool install、不得臆造**
 
 ## CI 通用铁律（改 workflow / 脚本前必读）
 
